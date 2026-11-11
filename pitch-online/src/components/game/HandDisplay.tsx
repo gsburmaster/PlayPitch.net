@@ -1,6 +1,10 @@
 import { useRef, useState, useEffect, useMemo } from "react";
 import type { CardData } from "../../types";
 import Card from "./Card";
+import { FAN_STEP_DEG, phoneHandDimensions } from "./handLayout";
+
+// The phone breakpoint in card.css.
+const PHONE_QUERY = "(max-width: 767px)";
 
 interface HandDisplayProps {
   cards: CardData[];
@@ -34,6 +38,7 @@ function sortedHandIndices(cards: CardData[]): number[] {
 
 function useCardDimensions() {
   const [dims, setDims] = useState({ width: 80, overlap: 28, height: 112 });
+  const [phoneWidth, setPhoneWidth] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -43,17 +48,22 @@ function useCardDimensions() {
       const o = parseInt(style.getPropertyValue("--card-overlap")) || 28;
       const h = parseInt(style.getPropertyValue("--card-height")) || 112;
       setDims({ width: w, overlap: o, height: h });
+      setPhoneWidth(window.matchMedia(PHONE_QUERY).matches ? document.documentElement.clientWidth : null);
     };
     update();
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  return { ref, ...dims };
+  return { ref, ...dims, phoneWidth };
 }
 
 export default function HandDisplay({ cards, faceUp, actionMask, isMyTurn, phase, onPlayCard }: HandDisplayProps) {
-  const { width: cardWidth, overlap, height: cardHeight } = useCardDimensions();
+  const fixedDims = useCardDimensions();
+  // Only once cards are being played: during bidding nothing is tapped, and on short
+  // phones a taller nine-card hand covers the side players' bids.
+  const { width: cardWidth, overlap, height: cardHeight } =
+    fixedDims.phoneWidth !== null && phase === 2 ? phoneHandDimensions(fixedDims.phoneWidth, cards.length) : fixedDims;
   const displayOrder = useMemo(() => sortedHandIndices(cards), [cards]);
 
   if (!faceUp) {
@@ -74,14 +84,25 @@ export default function HandDisplay({ cards, faceUp, actionMask, isMyTurn, phase
   const totalWidth = totalCards > 0 ? cardWidth + (totalCards - 1) * overlap : 0;
 
   return (
-    <div className="hand-display face-up" style={{ width: totalWidth, height: cardHeight + 8, position: "relative", margin: "0 auto" }}>
+    <div
+      className="hand-display face-up"
+      style={{
+        width: totalWidth,
+        height: cardHeight + 8,
+        position: "relative",
+        margin: "0 auto",
+        // The cards size themselves from these.
+        "--card-width": `${cardWidth}px`,
+        "--card-height": `${cardHeight}px`,
+      } as React.CSSProperties}
+    >
       {displayOrder.map((origIdx, displayIdx) => {
         const card = cards[origIdx];
         const isPlayable = isMyTurn && phase === 2 && actionMask?.[origIdx] === 1;
         const isDimmed = isMyTurn && phase === 2 && actionMask?.[origIdx] === 0;
 
         const midpoint = (totalCards - 1) / 2;
-        const rotation = (displayIdx - midpoint) * 3;
+        const rotation = (displayIdx - midpoint) * FAN_STEP_DEG;
 
         return (
           <Card

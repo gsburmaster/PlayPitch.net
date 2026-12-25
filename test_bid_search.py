@@ -96,5 +96,75 @@ class TestChoose(unittest.TestCase):
         self.assertEqual(worst[picked], max(worst.values()))
 
 
+class TestVectorizedBidSearch(unittest.TestCase):
+    def test_option_scores_vectorized_exact_rollout_parity(self):
+        """On identical deals, vectorized rollout produces the exact same round margins as bid_search.rollout_round."""
+        import torch
+        import rule_bot as rb
+        from vectorized_env import VectorizedPitchEnv, PHASE_BIDDING, vectorized_rule_bot_actions
+
+        class ZeroLogitNet(torch.nn.Module):
+            lstm_hidden = 16
+            def forward(self, obs, h, c):
+                B, T, _ = obs.shape
+                return torch.zeros(B, T, 24, device=obs.device), torch.zeros(B, T, device=obs.device), h, c
+
+        net = ZeroLogitNet()
+        dev = torch.device("cpu")
+
+        for phase in (Phase.BIDDING, Phase.CHOOSESUIT):
+            env = env_at(phase, seed=3)
+            team = env.current_player % 2
+            mask = env._get_action_mask()
+            options = [int(a) for a in np.flatnonzero(mask)]
+
+            # Exact single-world parity (no re-determinization) against bid_search.rollout_round
+            for opp_mode, opp_fn in (("net", None), ("rulebot", rb.pick_action)):
+                vec = VectorizedPitchEnv.from_pitch_env(env, len(options), dev)
+                start_margin = vec.scores[:, team].float() - vec.scores[:, 1 - team].float()
+                start_rounds = vec.num_rounds_played.clone()
+                obs, _, dones = vec.step(torch.tensor(options, dtype=torch.long))
+                for _ in range(400):
+                    active = (~dones) & (vec.num_rounds_played == start_rounds)
+                    if not active.any():
+                        break
+                    masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+                    is_opp_bid = (
+                        active
+                        & (opp_mode == "rulebot")
+                        & (vec.phase == PHASE_BIDDING)
+                        & ((vec.current_player.long() % 2) != team)
+                    )
+                    acts = masks.to(torch.int16).argmax(dim=1)  # matches ZeroLogitNet / first_legal_stub
+                    if is_opp_bid.any():
+                        acts = torch.where(is_opp_bid, vectorized_rule_bot_actions(vec, masks=masks), acts)
+                    obs, _, dones = vec.step(acts, active_mask=active)
+                vec_deltas = (vec.scores[:, team].float() - vec.scores[:, 1 - team].float() - start_margin).tolist()
+                py_deltas = [
+                    float(bid_search.rollout_round(env.deep_copy(), a, team, first_legal_stub, opp_fn))
+                    for a in options
+                ]
+                self.assertEqual(vec_deltas, py_deltas, f"Mismatch phase={phase} opp={opp_mode}")
+
+            # Smoke + untouched env check for option_scores_vectorized
+            before = (card_keys(env), list(env.scores), env.current_player, env.phase)
+            gen = torch.Generator(device=dev).manual_seed(123)
+            scores = bid_search.option_scores_vectorized(env, net, dev, n_rollouts=8, generator=gen)
+            self.assertEqual(sorted(scores.keys()), options)
+            self.assertTrue(all(np.isfinite(v) for v in scores.values()))
+            self.assertEqual(before, (card_keys(env), list(env.scores), env.current_player, env.phase))
+
+        # Batch API across BIDDING + CHOOSESUIT simultaneously
+        e_bid = env_at(Phase.BIDDING, seed=4)
+        e_suit = env_at(Phase.CHOOSESUIT, seed=5)
+        batch_res = bid_search.option_scores_batch_vectorized(
+            [e_bid, e_suit], net, dev, n_rollouts=8, generator=torch.Generator(device=dev).manual_seed(99)
+        )
+        self.assertEqual(len(batch_res), 2)
+        self.assertEqual(sorted(batch_res[0].keys()), [int(a) for a in np.flatnonzero(e_bid._get_action_mask())])
+        self.assertEqual(sorted(batch_res[1].keys()), [int(a) for a in np.flatnonzero(e_suit._get_action_mask())])
+        self.assertTrue(all(np.isfinite(v) for d in batch_res for v in d.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

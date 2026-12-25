@@ -28,7 +28,7 @@ describe("bid model (agent_0_bid.onnx)", () => {
 
   it("matches PyTorch logits on real bid / suit-choice observations", async () => {
     for (const v of vectors) {
-      const out = await sess.run({ state: new ort.Tensor("float32", Float32Array.from(v.obs), [1, 141]) });
+      const out = await sess.run({ state: new ort.Tensor("float32", Float32Array.from(v.obs), [1, v.obs.length]) });
       const logits = out["logits"].data as Float32Array;
       for (let a = 0; a < 24; a++) expect(Math.abs(logits[a] - v.logits[a])).toBeLessThan(1e-4);
     }
@@ -42,7 +42,9 @@ describe("bid model (agent_0_bid.onnx)", () => {
       e.reset(dealer);
       expect(e.phase).toBe(Phase.BIDDING);
       const mask = e.getActionMask();
-      const obs = flattenObservation(e, e.currentPlayer);
+      // The model reads the leading slice of the observation it was exported for
+      // (141 for the current agent_0_bid.onnx; 161 once it is retrained).
+      const obs = flattenObservation(e, e.currentPlayer).slice(0, vectors[0].obs.length);
       const out = await sess.run({ state: new ort.Tensor("float32", obs, [1, obs.length]) });
       const logits = out["logits"].data as Float32Array;
       let best = -1;

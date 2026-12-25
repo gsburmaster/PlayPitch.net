@@ -23,13 +23,13 @@ import torch.nn.functional as F
 
 from pitch_env import PitchEnv, Phase
 from train import flatten_observation
-from train_ppo import PPOActorCritic, export_ppo_onnx
+from train_ppo import PPOActorCritic, export_ppo_onnx, expand_ppo_input_dim
 from config_alphazero import AlphaZeroConfig
 import bid_search
 import is_mcts
 import rule_bot
 
-MASK_SLICE = slice(95, 119)  # action_mask offset in the 141-dim obs
+MASK_SLICE = slice(95, 119)  # action_mask offset in the 161-dim obs
 
 
 def _resolve_device(s: str) -> torch.device:
@@ -89,6 +89,7 @@ def load_net_from(path: str, cfg: AlphaZeroConfig, device: torch.device) -> AZNe
                 use_lstm=cfg.use_lstm, separate_value=cfg.separate_value,
                 value_hidden=cfg.value_hidden).to(device)
     ck = torch.load(path, map_location=device, weights_only=False)
+    ck["model_state"] = expand_ppo_input_dim(ck["model_state"], cfg.input_dim)  # 141-dim v11 -> 161
     missing, unexpected = net.load_state_dict(ck["model_state"], strict=False)
     if unexpected or any(not k.startswith("v_") for k in missing):
         raise RuntimeError(f"checkpoint/arch mismatch for {path}: "

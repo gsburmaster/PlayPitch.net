@@ -20,8 +20,7 @@
 import * as ort from "onnxruntime-node";
 import { PitchEngine } from "../game/PitchEngine.js";
 import { Phase } from "../game/constants.js";
-import { getSession, isLSTMModel } from "../ai/AIPlayer.js";
-import { flattenObservation } from "../ai/flattenObservation.js";
+import { getSession, isLSTMModel, observationFor } from "../ai/AIPlayer.js";
 import { ismctsSearch } from "../ai/search.js";
 import { pickRuleBotAction } from "./ruleBot.js";
 import path from "path";
@@ -85,7 +84,7 @@ async function reactiveForward(
   const sess = model ? model.session : await getSession();
   if (!sess) throw new Error("harness: ONNX model not found");
   const lstm = model ? model.isLSTM : isLSTMModel();
-  const obs = flattenObservation(engine, seat);
+  const obs = observationFor(sess, engine, seat);
   if (lstm) {
     const r = await sess.run({
       state: new ort.Tensor("float32", obs, [1, 1, obs.length]),

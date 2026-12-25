@@ -40,7 +40,7 @@ const MODEL_DIR = path.resolve(import.meta.dirname, "../../../");
 const MODEL_PATH = process.env.PITCH_MODEL_PATH
   ? path.resolve(process.env.PITCH_MODEL_PATH)
   : path.join(MODEL_DIR, "agent_0_longtraining.onnx");
-// Separate bid/trump-suit model (distill_bids.py BidNet: "state" [B,141] -> "logits"
+// Separate bid/trump-suit model (distill_bids.py BidNet: "state" [B,D] -> "logits"
 // [B,24]); if missing, the main model bids as before.
 const BID_MODEL_PATH = process.env.PITCH_BID_MODEL_PATH
   ? path.resolve(process.env.PITCH_BID_MODEL_PATH)
@@ -67,6 +67,18 @@ async function loadBidModel(): Promise<ort.InferenceSession | null> {
   }
 }
 
+/**
+ * flattenObservation() sized for `sess`. Features are only ever appended to the
+ * observation (141 -> 161), so a model exported for fewer inputs reads the leading
+ * slice — the exact vector it was trained on.
+ */
+export function observationFor(sess: ort.InferenceSession, engine: PitchEngine, seat: number): Float32Array {
+  const obs = flattenObservation(engine, seat);
+  const meta = sess.inputMetadata[sess.inputNames.indexOf("state")];
+  const width = meta?.isTensor ? meta.shape[meta.shape.length - 1] : undefined;
+  return typeof width === "number" && width < obs.length ? obs.slice(0, width) : obs;
+}
+
 export function getSession(): Promise<ort.InferenceSession | null> {
   return (sessionLoad ??= loadModel());
 }
@@ -90,7 +102,7 @@ export async function evaluatePolicyValue(
 ): Promise<{ policy: Float32Array; value: number } | null> {
   const sess = await getSession();
   if (!sess) return null;
-  const obs = flattenObservation(engine, seat);
+  const obs = observationFor(sess, engine, seat);
 
   if (modelHasLSTM) {
     const stateTensor = new ort.Tensor("float32", obs, [1, 1, obs.length]);
@@ -128,7 +140,7 @@ export async function evaluatePolicyValueBatch(
   }
 
   const B = positions.length;
-  const obs = positions.map(({ engine, seat }) => flattenObservation(engine, seat));
+  const obs = positions.map(({ engine, seat }) => observationFor(sess, engine, seat));
   const D = obs[0].length;
   const state = new Float32Array(B * D);
   obs.forEach((o, i) => state.set(o, i * D));
@@ -213,13 +225,14 @@ export async function pickAIAction(
 
   try {
     const seatIndex = engine.currentPlayer;
-    const obs = flattenObservation(engine, seatIndex);
+    const obs = observationFor(sess, engine, seatIndex);
 
     let scores: Float32Array;
     const bidSess = engine.phase !== Phase.PLAYING ? await getBidSession() : null;
 
     if (bidSess) {
-      const results = await bidSess.run({ state: new ort.Tensor("float32", obs, [1, obs.length]) });
+      const bidObs = observationFor(bidSess, engine, seatIndex);
+      const results = await bidSess.run({ state: new ort.Tensor("float32", bidObs, [1, bidObs.length]) });
       scores = results["logits"].data as Float32Array;
     } else if (modelHasLSTM) {
       // PPO+LSTM model: pass hidden state, get logits back

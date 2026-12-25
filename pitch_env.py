@@ -78,13 +78,17 @@ class PitchEnv(gym.Env):
             'action_mask': gym.spaces.Box(low=0, high=1, shape=(self.num_actions,), dtype=np.int8),
             'derived_features': gym.spaces.Box(low=0, high=1, shape=(10,), dtype=np.float32),
             'bid_features': gym.spaces.Box(low=0, high=1, shape=(12,), dtype=np.float32),
+            'bid_history_features': gym.spaces.Box(low=-1, high=1, shape=(16,), dtype=np.float32),
+            'endgame_features': gym.spaces.Box(low=0, high=1, shape=(4,), dtype=np.float32),
         })
         self.reset()
 
     def loadGameState(self, deck: Card, hands, round_scores,
                  scores, current_bid, current_high_bidder, dealer, current_player,
                  trump_suit,phase,tricks,played_cards,current_trick,trick_winner,
-                 player_cards_taken, number_of_rounds_played, playing_iterator):
+                 player_cards_taken, number_of_rounds_played, playing_iterator,
+                 current_round_bids=None, seat_voluntary_bids=None, seat_bid_sum=None,
+                 seat_auctions_won=None, seat_sets=None):
         super(PitchEnv, self).__init__()
         self.played_cards = []
         self.num_actions = 24  # 10 for cards in hand, 9 for possible bids (pass, 5-10, shoot the moon, double shoot the moon), 4 for choosing suit, one for no valid play
@@ -108,6 +112,8 @@ class PitchEnv(gym.Env):
             'action_mask': gym.spaces.Box(low=0, high=1, shape=(self.num_actions,), dtype=np.int8),
             'derived_features': gym.spaces.Box(low=0, high=1, shape=(10,), dtype=np.float32),
             'bid_features': gym.spaces.Box(low=0, high=1, shape=(12,), dtype=np.float32),
+            'bid_history_features': gym.spaces.Box(low=-1, high=1, shape=(16,), dtype=np.float32),
+            'endgame_features': gym.spaces.Box(low=0, high=1, shape=(4,), dtype=np.float32),
         })
         try:
             self.deck = deck
@@ -127,6 +133,12 @@ class PitchEnv(gym.Env):
             self.player_cards_taken = player_cards_taken
             self.number_of_rounds_played = number_of_rounds_played
             self.playing_iterator = playing_iterator
+            # Bid history (absolute seat order); defaults = fresh game
+            self.current_round_bids = list(current_round_bids) if current_round_bids is not None else [-1, -1, -1, -1]
+            self.seat_voluntary_bids = list(seat_voluntary_bids) if seat_voluntary_bids is not None else [0, 0, 0, 0]
+            self.seat_bid_sum = list(seat_bid_sum) if seat_bid_sum is not None else [0, 0, 0, 0]
+            self.seat_auctions_won = list(seat_auctions_won) if seat_auctions_won is not None else [0, 0, 0, 0]
+            self.seat_sets = list(seat_sets) if seat_sets is not None else [0, 0, 0, 0]
         except:
             raise Exception("Unable to load game state from inputted arguments")
         return
@@ -153,6 +165,13 @@ class PitchEnv(gym.Env):
         self.number_of_rounds_played = 0
         self.playing_iterator = 0
         self.last_trick_points = [0, 0]
+        # Bid history, absolute seat order. current_round_bids: -1 = not yet acted,
+        # 0 = passed, 5..12 = bid. The seat_* counters persist across rounds.
+        self.current_round_bids = [-1, -1, -1, -1]
+        self.seat_voluntary_bids = [0, 0, 0, 0]
+        self.seat_bid_sum = [0, 0, 0, 0]
+        self.seat_auctions_won = [0, 0, 0, 0]
+        self.seat_sets = [0, 0, 0, 0]
         self._deal_cards()
         observation = self._get_observation()
         info = {}
@@ -182,6 +201,11 @@ class PitchEnv(gym.Env):
         clone.round_scores = list(self.round_scores)
         clone.player_cards_taken = list(self.player_cards_taken)
         clone.last_trick_points = list(self.last_trick_points)
+        clone.current_round_bids = list(self.current_round_bids)
+        clone.seat_voluntary_bids = list(self.seat_voluntary_bids)
+        clone.seat_bid_sum = list(self.seat_bid_sum)
+        clone.seat_auctions_won = list(self.seat_auctions_won)
+        clone.seat_sets = list(self.seat_sets)
         # Lists of Cards (Card attrs never mutated)
         clone.deck = list(self.deck)
         clone.played_cards = list(self.played_cards)
@@ -302,8 +326,11 @@ class PitchEnv(gym.Env):
         if 11 <=action <= 18: #bid 5-double moon, works normally. assumes you pass in a valid bid
             self.current_bid = action - 6
             self.current_high_bidder = self.current_player
+            self.current_round_bids[self.current_player] = action - 6
         elif (action != 10):
             raise Exception(f"invalid action passed to handle bid. Action: {action}")
+        else:
+            self.current_round_bids[self.current_player] = 0
         
         if self.current_player == self.dealer:
             # Dealer was the last to bid — bidding round complete
@@ -400,6 +427,7 @@ class PitchEnv(gym.Env):
                     self.deck.remove(replacement)
 
     def _end_round(self):
+        self._update_bid_history()
         #add the scores up
         if self.current_bid <= 10:
             if (self.round_scores[(self.current_high_bidder) % 2] >= self.current_bid):
@@ -426,9 +454,32 @@ class PitchEnv(gym.Env):
         self.current_trick = []
         self.trick_winner = None
         self.player_cards_taken = [-1,-1,-1,-1]
+        self.current_round_bids = [-1, -1, -1, -1]
         self.number_of_rounds_played += 1
         self.playing_iterator = 0
         self._deal_cards()
+
+    def _update_bid_history(self):
+        """Fold this round's auction into the cross-round per-seat counters. Called at
+        the top of _end_round (before the dealer advances). A dealer's forced 5 after
+        three passes is not a voluntary bid, and winning that auction is not counted."""
+        hb = self.current_high_bidder
+        if self.current_bid <= 10:
+            bid_made = self.round_scores[hb % 2] >= self.current_bid
+        else:
+            bid_made = self.round_scores[hb % 2] == 10
+        all_others_passed = all(self.current_round_bids[p] == 0 for p in range(4) if p != self.dealer)
+        for s in range(4):
+            b = self.current_round_bids[s]
+            is_forced_5 = s == self.dealer and b == 5 and all_others_passed
+            if b > 0 and not is_forced_5:
+                self.seat_voluntary_bids[s] += 1
+                self.seat_bid_sum[s] += b
+        hb_forced_5 = hb == self.dealer and self.current_bid == 5 and all_others_passed
+        if not hb_forced_5:
+            self.seat_auctions_won[hb] += 1
+            if not bid_made:
+                self.seat_sets[hb] += 1
         
 
     def _resolve_trick(self):
@@ -534,6 +585,8 @@ class PitchEnv(gym.Env):
             'action_mask': self._get_action_mask(),
             'derived_features': self._get_derived_features(),
             'bid_features': self._get_bid_features(),
+            'bid_history_features': self._get_bid_history_features(),
+            'endgame_features': self._get_endgame_features(),
         }
 
     def _get_derived_features(self) -> np.ndarray:
@@ -623,6 +676,38 @@ class PitchEnv(gym.Env):
             feats[base + 1] = cnt / 9.0
             feats[base + 2] = (hi - 2) / 13.0 if hi > 0 else 0.0
         return feats
+
+    def _get_bid_history_features(self) -> np.ndarray:
+        """16 floats, seat-relative [me, LHO, partner, RHO]. [0..3]: this round's bid
+        per seat (-1 not yet acted, 0 pass, bid/12). [4..15]: per seat, voluntary bid
+        rate, mean voluntary bid / 12, and shrunk set rate on auctions won."""
+        feats = np.zeros(16, dtype=np.float32)
+        cp = self.current_player
+        for k in range(4):
+            s = (cp + k) % 4
+            b = self.current_round_bids[s]
+            feats[k] = -1.0 if b < 0 else b / 12.0
+            base = 4 + k * 3
+            vb = self.seat_voluntary_bids[s]
+            feats[base + 0] = vb / (self.number_of_rounds_played + 1.0)
+            feats[base + 1] = self.seat_bid_sum[s] / (12.0 * max(vb, 1))
+            feats[base + 2] = self.seat_sets[s] / (self.seat_auctions_won[s] + 1.0)
+        return feats
+
+    def _get_endgame_features(self) -> np.ndarray:
+        """4 floats, team-relative: fraction of the threshold still needed (mine, opp)
+        and a ramp over the final 10 points, where one made bid can win (mine, opp)."""
+        t = float(self.win_threshold)
+        my_team = self.current_player % 2
+        my_s = self.scores[my_team]
+        opp_s = self.scores[1 - my_team]
+        clamp = lambda x: min(max(x, 0.0), 1.0)
+        return np.array([
+            clamp((t - my_s) / t),
+            clamp((t - opp_s) / t),
+            clamp((my_s - (t - 10.0)) / 10.0),
+            clamp((opp_s - (t - 10.0)) / 10.0),
+        ], dtype=np.float32)
 
     def _get_action_mask(self):
         mask = np.zeros(self.num_actions, dtype=np.int8) #17 = shoot moon

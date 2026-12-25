@@ -501,5 +501,171 @@ class TestONNX(unittest.TestCase):
         os.unlink(path)
 
 
+class TestVectorizedPPO(unittest.TestCase):
+    """Tests for GPU-vectorized PPO rollout collection, BC pretraining, and eval."""
+
+    def _make_161_config(self, use_lstm: bool = False) -> PPOConfig:
+        cfg = PPOConfig()
+        cfg.input_dim = 161
+        cfg.lstm_hidden = 16
+        cfg.head_hidden = 8
+        cfg.multi_head = True
+        cfg.use_lstm = use_lstm
+        cfg.vectorized = True
+        cfg.num_envs = 8
+        cfg.rollout_steps = 16
+        cfg.bptt_chunk = 8
+        cfg.mini_batch_size = 32
+        cfg.ppo_epochs = 2
+        cfg.bc_games = 16
+        cfg.bc_epochs = 2
+        cfg.bc_batch_size = 64
+        return cfg
+
+    def test_vectorized_collector_and_ppo_update_rulebot(self):
+        from train_ppo import VectorizedPitchRolloutCollector
+        cfg = self._make_161_config(use_lstm=False)
+        dev = torch.device("cpu")
+        agent = PPOActorCritic(
+            input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+            lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+            multi_head=cfg.multi_head, phase_index=cfg.phase_index,
+            use_lstm=cfg.use_lstm,
+        ).to(dev)
+        collector = VectorizedPitchRolloutCollector(cfg.num_envs, cfg, dev)
+        collector.reset_envs(threshold=54)
+
+        buf, last_vals, last_dones = collector.collect(agent, cfg.rollout_steps, threshold=54, noise=0.1)
+        self.assertEqual(buf.obs.shape, (cfg.rollout_steps, cfg.num_envs, 161))
+        self.assertEqual(last_vals.shape, (cfg.num_envs,))
+        self.assertEqual(last_dones.shape, (cfg.num_envs,))
+        # Every sampled action must be legal under its recorded mask
+        chosen_valid = buf.masks.gather(2, buf.actions.unsqueeze(-1)).squeeze(-1)
+        self.assertTrue((chosen_valid == 1.0).all())
+
+        norm = RunningMeanStd()
+        norm.update(buf.rewards)
+        buf.rewards = norm.normalize(buf.rewards)
+        adv, ret = buf.compute_gae(last_vals, last_dones, cfg.gamma, cfg.gae_lambda)
+        self.assertTrue(torch.isfinite(adv).all())
+        self.assertTrue(torch.isfinite(ret).all())
+
+        trainer = PPOTrainer(agent, cfg.lr, cfg.clip_eps, cfg.value_coef, cfg.entropy_coef, cfg.max_grad_norm, dev)
+        stats = trainer.update(buf, adv, ret, cfg.ppo_epochs, cfg.mini_batch_size, cfg.bptt_chunk)
+        self.assertTrue(np.isfinite(stats["loss"]))
+
+    def test_vectorized_collector_self_play_and_lstm(self):
+        from train_ppo import VectorizedPitchRolloutCollector
+        for use_lstm in (False, True):
+            cfg = self._make_161_config(use_lstm=use_lstm)
+            dev = torch.device("cpu")
+            agent = PPOActorCritic(
+                input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+                lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+                multi_head=cfg.multi_head, phase_index=cfg.phase_index,
+                use_lstm=use_lstm,
+            ).to(dev)
+            opp = PPOActorCritic(
+                input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+                lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+                multi_head=cfg.multi_head, phase_index=cfg.phase_index,
+                use_lstm=use_lstm,
+            ).to(dev)
+            collector = VectorizedPitchRolloutCollector(cfg.num_envs, cfg, dev)
+            collector.reset_envs(threshold=20)
+            buf, last_vals, last_dones = collector.collect(agent, cfg.rollout_steps, threshold=20, opp_net=opp)
+            self.assertEqual(buf.obs.shape, (cfg.rollout_steps, cfg.num_envs, 161))
+            chosen_valid = buf.masks.gather(2, buf.actions.unsqueeze(-1)).squeeze(-1)
+            self.assertTrue((chosen_valid == 1.0).all())
+            adv, ret = buf.compute_gae(last_vals, last_dones, cfg.gamma, cfg.gae_lambda)
+            self.assertTrue(torch.isfinite(adv).all())
+
+    def test_vectorized_eval_and_bc(self):
+        from train_ppo import evaluate_ppo_vs_rulebot_vectorized, pretrain_behavioral_cloning_vectorized
+        cfg = self._make_161_config(use_lstm=False)
+        dev = torch.device("cpu")
+        agent = PPOActorCritic(
+            input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+            lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+            multi_head=cfg.multi_head, phase_index=cfg.phase_index,
+            use_lstm=False,
+        ).to(dev)
+        pretrain_behavioral_cloning_vectorized(agent, cfg, dev)
+        res = evaluate_ppo_vs_rulebot_vectorized(agent, cfg, num_games=16, threshold=20, device=dev)
+        self.assertGreaterEqual(res["win_rate"], 0.0)
+        self.assertLessEqual(res["win_rate"], 1.0)
+        self.assertTrue(np.isfinite(res["avg_margin"]))
+
+    def test_diverse_bidders_and_endgame_resets(self):
+        from train_ppo import VectorizedPitchRolloutCollector
+        for use_opp in (False, True):
+            cfg = self._make_161_config(use_lstm=False)
+            cfg.diverse_bidders = True
+            cfg.endgame_reset_prob = 0.5
+            cfg.rollout_steps = 32
+            dev = torch.device("cpu")
+            mk = lambda: PPOActorCritic(
+                input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+                lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+                multi_head=cfg.multi_head, phase_index=cfg.phase_index, use_lstm=False,
+            ).to(dev)
+            agent = mk()
+            collector = VectorizedPitchRolloutCollector(cfg.num_envs, cfg, dev)
+            collector.reset_envs(threshold=54)
+            self.assertEqual(collector.env.endgame_reset_prob, 0.5)
+            self.assertTrue(((collector.bid_profiles >= 0) & (collector.bid_profiles < 6)).all())
+            buf, last_vals, last_dones = collector.collect(
+                agent, cfg.rollout_steps, threshold=54, opp_net=mk() if use_opp else None)
+            self.assertEqual(buf.obs.shape, (cfg.rollout_steps, cfg.num_envs, 161))
+            chosen_valid = buf.masks.gather(2, buf.actions.unsqueeze(-1)).squeeze(-1)
+            self.assertTrue((chosen_valid == 1.0).all())
+            adv, _ = buf.compute_gae(last_vals, last_dones, cfg.gamma, cfg.gae_lambda)
+            self.assertTrue(torch.isfinite(adv).all())
+
+
+class TestExpandInputDim(unittest.TestCase):
+    """141-dim checkpoints warm-start 161-dim models (zero-padded inputs)."""
+
+    def _net(self, d):
+        return PPOActorCritic(input_dim=d, lstm_hidden=16, head_hidden=8,
+                              multi_head=True, use_lstm=False)
+
+    def test_expand_state_dict(self):
+        from train_ppo import expand_ppo_input_dim
+        old = self._net(141).state_dict()
+        new = expand_ppo_input_dim(old, 161)
+        torch.testing.assert_close(new["norm.weight"][:141], old["norm.weight"])
+        torch.testing.assert_close(new["norm.weight"][141:], torch.ones(20))
+        torch.testing.assert_close(new["norm.bias"][141:], torch.zeros(20))
+        torch.testing.assert_close(new["proj.weight"][:, :141], old["proj.weight"])
+        torch.testing.assert_close(new["proj.weight"][:, 141:], torch.zeros(16, 20))
+        net = self._net(161)
+        net.load_state_dict(new)          # strict: every shape matches
+        self.assertIs(expand_ppo_input_dim(new, 161)["norm.weight"], new["norm.weight"])
+
+    def test_resume_and_opponent_from_141_checkpoint(self):
+        import os, tempfile
+        from train_ppo import save_checkpoint, load_checkpoint, load_opponent_net, PPOTrainer
+        cfg = PPOConfig()
+        cfg.lstm_hidden, cfg.head_hidden, cfg.use_lstm = 16, 8, False
+        old = self._net(141)
+        old_opt = torch.optim.Adam(old.parameters())
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pool_step35651584.pt")
+            save_checkpoint(path, old, old_opt, 35651584, 0.6, 2, cfg)
+            agent = self._net(161)
+            trainer = PPOTrainer(agent, 1e-4, 0.2, 0.5, 0.01, 0.5, torch.device("cpu"))
+            steps, best, cur = load_checkpoint(path, agent, trainer.opt, torch.device("cpu"))
+            self.assertEqual((steps, best, cur), (0, 0.6, 2))   # fresh fine-tuning phase
+            self.assertEqual(len(trainer.opt.state), 0)           # optimizer reset
+            opp = load_opponent_net(path, cfg)
+        for net in (agent, opp):
+            torch.testing.assert_close(net.proj.weight[:, :141], old.proj.weight)
+            torch.testing.assert_close(net.mlp[0].weight, old.mlp[0].weight)
+            torch.testing.assert_close(net.play_head[2].bias, old.play_head[2].bias)
+            logits, _, _, _ = net(torch.randn(3, 1, 161), torch.zeros(1, 3, 16), torch.zeros(1, 3, 16))
+            self.assertEqual(tuple(logits.shape), (3, 1, 24))
+
+
 if __name__ == "__main__":
     unittest.main()

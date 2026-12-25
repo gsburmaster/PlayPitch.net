@@ -8,8 +8,8 @@ class AlphaZeroConfig:
     seed: int = 42
     device: str = "auto"            # net training device; self-play workers always use CPU
 
-    # Net arch (must match the warm-start checkpoint; v11 = feedforward multi-head 141)
-    input_dim: int = 141
+    # Net arch (v11 = feedforward multi-head; 141-dim checkpoints are zero-padded to 161 on load)
+    input_dim: int = 161
     output_dim: int = 24
     lstm_hidden: int = 128
     head_hidden: int = 64

@@ -23,12 +23,16 @@ import type { Card } from "../game/constants.js";
  *   player_cards_taken (4,) = 4
  *   action_mask       (24,) = 24
  *   derived_features  (10,) = 10
- *   bid_features      (12,) = 12   — per-suit hand strength (trump pts/count/high)
+ *   bid_features      (12,) = 12   — per-suit hand strength (trump pts/count/high)  [129..140]
+ *   bid_history_features (16,) = 16 — seat-relative [me, LHO, partner, RHO]:        [141..156]
+ *                                     this round's bids (-1 not acted, 0 pass, bid/12),
+ *                                     then per seat (bid rate, mean bid/12, set rate)
+ *   endgame_features   (4,) = 4    — team-relative points-to-win and final-10 ramps [157..160]
  *   ─────────────────────────
- *   Total:                  141
+ *   Total:                  161
  */
 export function flattenObservation(engine: PitchEngine, seatIndex: number): Float32Array {
-  const out = new Float32Array(141);
+  const out = new Float32Array(161);
   let offset = 0;
 
   // helper to write a card (suit, rank) pair
@@ -207,6 +211,29 @@ export function flattenObservation(engine: PitchEngine, seatIndex: number): Floa
     out[offset++] = cnt / 9.0;
     out[offset++] = hi > 0 ? (hi - 2) / 13.0 : 0.0;
   }
+
+  // bid_history_features (16) — mirrors pitch_env._get_bid_history_features()
+  for (let k = 0; k < 4; k++) {
+    const b = engine.currentRoundBids[(cp + k) % 4];
+    out[offset++] = b < 0 ? -1.0 : b / 12.0;
+  }
+  for (let k = 0; k < 4; k++) {
+    const s = (cp + k) % 4;
+    const vb = engine.seatVoluntaryBids[s];
+    out[offset++] = vb / (engine.numberOfRoundsPlayed + 1.0);
+    out[offset++] = engine.seatBidSum[s] / (12.0 * Math.max(vb, 1));
+    out[offset++] = engine.seatSets[s] / (engine.seatAuctionsWon[s] + 1.0);
+  }
+
+  // endgame_features (4) — mirrors pitch_env._get_endgame_features()
+  const t = engine.winThreshold;
+  const myS = engine.scores[myTeam];
+  const oppS = engine.scores[1 - myTeam];
+  const clamp01 = (x: number) => Math.min(Math.max(x, 0.0), 1.0);
+  out[offset++] = clamp01((t - myS) / t);
+  out[offset++] = clamp01((t - oppS) / t);
+  out[offset++] = clamp01((myS - (t - 10.0)) / 10.0);
+  out[offset++] = clamp01((oppS - (t - 10.0)) / 10.0);
 
   return out;
 }

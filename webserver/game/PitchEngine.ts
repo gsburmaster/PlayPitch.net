@@ -65,6 +65,13 @@ export class PitchEngine {
   playingIterator = 0;
   gameOver = false;
   winner: 0 | 1 | null = null;
+  // Bid history, absolute seat order (mirrors pitch_env.py). currentRoundBids:
+  // -1 = not yet acted, 0 = passed, 5..12 = bid. The seat* counters span the game.
+  currentRoundBids: number[] = [-1, -1, -1, -1];
+  seatVoluntaryBids: number[] = [0, 0, 0, 0];
+  seatBidSum: number[] = [0, 0, 0, 0];
+  seatAuctionsWon: number[] = [0, 0, 0, 0];
+  seatSets: number[] = [0, 0, 0, 0];
 
   constructor(winThreshold = 54) {
     this.winThreshold = winThreshold;
@@ -91,6 +98,11 @@ export class PitchEngine {
     this.playingIterator = 0;
     this.gameOver = false;
     this.winner = null;
+    this.currentRoundBids = [-1, -1, -1, -1];
+    this.seatVoluntaryBids = [0, 0, 0, 0];
+    this.seatBidSum = [0, 0, 0, 0];
+    this.seatAuctionsWon = [0, 0, 0, 0];
+    this.seatSets = [0, 0, 0, 0];
     this.dealCards();
   }
 
@@ -113,6 +125,7 @@ export class PitchEngine {
     this.playerCardsTaken = [-1, -1, -1, -1];
     this.numberOfRoundsPlayed++;
     this.playingIterator = 0;
+    this.currentRoundBids = [-1, -1, -1, -1];
     this.dealCards();
   }
 
@@ -228,6 +241,11 @@ export class PitchEngine {
     c.playingIterator = this.playingIterator;
     c.gameOver = this.gameOver;
     c.winner = this.winner;
+    c.currentRoundBids = [...this.currentRoundBids];
+    c.seatVoluntaryBids = [...this.seatVoluntaryBids];
+    c.seatBidSum = [...this.seatBidSum];
+    c.seatAuctionsWon = [...this.seatAuctionsWon];
+    c.seatSets = [...this.seatSets];
     return c;
   }
 
@@ -264,11 +282,13 @@ export class PitchEngine {
     if (action >= 11 && action <= 18) {
       this.currentBid = action - 6;
       this.currentHighBidder = this.currentPlayer;
+      this.currentRoundBids[actingSeat] = action - 6;
       events.push({
         type: "bid",
         data: { seatIndex: actingSeat, action: this.currentBid },
       });
     } else if (action === ACTION_PASS) {
+      this.currentRoundBids[actingSeat] = 0;
       events.push({
         type: "bid",
         data: { seatIndex: actingSeat, action: "pass" },
@@ -462,6 +482,8 @@ export class PitchEngine {
       ? this.roundScores[this.currentHighBidder % 2] >= this.currentBid
       : this.roundScores[this.currentHighBidder % 2] === 10;
 
+    this.updateBidHistory(bidMade);
+
     const roundEndData: RoundEndResult = {
       bidderTeam: this.currentHighBidder % 2,
       bidAmount: this.currentBid,
@@ -492,6 +514,31 @@ export class PitchEngine {
     }
 
     return events;
+  }
+
+  /**
+   * Fold this round's auction into the per-seat counters (mirrors
+   * pitch_env._update_bid_history). Runs before the dealer advances. A dealer's
+   * forced 5 after three passes is neither a voluntary bid nor a counted auction win.
+   */
+  private updateBidHistory(bidMade: boolean): void {
+    const allOthersPassed = [0, 1, 2, 3].every(
+      (p) => p === this.dealer || this.currentRoundBids[p] === 0,
+    );
+    for (let s = 0; s < 4; s++) {
+      const b = this.currentRoundBids[s];
+      const isForced5 = s === this.dealer && b === 5 && allOthersPassed;
+      if (b > 0 && !isForced5) {
+        this.seatVoluntaryBids[s] += 1;
+        this.seatBidSum[s] += b;
+      }
+    }
+    const hb = this.currentHighBidder;
+    const hbForced5 = hb === this.dealer && this.currentBid === 5 && allOthersPassed;
+    if (!hbForced5) {
+      this.seatAuctionsWon[hb] += 1;
+      if (!bidMade) this.seatSets[hb] += 1;
+    }
   }
 
   private resolveTrick(): TrickResult {

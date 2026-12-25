@@ -12,6 +12,7 @@ import {
   ACTION_NO_VALID_PLAY,
   NUM_ACTIONS,
 } from "../game/constants.js";
+import { flattenObservation } from "../ai/flattenObservation.js";
 
 describe("PitchEngine", () => {
   let engine: PitchEngine;
@@ -1233,6 +1234,108 @@ describe("PitchEngine", () => {
       for (const c of counts) {
         expect(c).toBe(9);
       }
+    });
+  });
+  // --- Bid history (observation features 141..156) ---
+
+  describe("bid history", () => {
+    /** Force the current round to end via empty hands + a no-valid-play step. */
+    function finishRound(e: PitchEngine, roundScores: [number, number]): void {
+      e.roundScores = roundScores;
+      e.phase = Phase.PLAYING;
+      e.trumpSuit = Suit.HEARTS;
+      e.hands = [[], [], [], []];
+      e.currentTrick = [];
+      e.currentPlayer = 0;
+      e.playingIterator = 0;
+      e.step(ACTION_NO_VALID_PLAY);
+    }
+
+    it("starts empty on reset", () => {
+      expect(engine.currentRoundBids).toEqual([-1, -1, -1, -1]);
+      expect(engine.seatVoluntaryBids).toEqual([0, 0, 0, 0]);
+      expect(engine.seatBidSum).toEqual([0, 0, 0, 0]);
+      expect(engine.seatAuctionsWon).toEqual([0, 0, 0, 0]);
+      expect(engine.seatSets).toEqual([0, 0, 0, 0]);
+    });
+
+    it("currentRoundBids tracks the auction and persists into CHOOSESUIT and PLAYING", () => {
+      // dealer 0 -> seat 1 opens
+      engine.step(ACTION_PASS);
+      expect(engine.currentRoundBids).toEqual([-1, 0, -1, -1]);
+      engine.step(ACTION_BID_START + 1); // seat 2 bids 6
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_PASS); // dealer
+      expect(engine.phase).toBe(Phase.CHOOSESUIT);
+      expect(engine.currentRoundBids).toEqual([0, 0, 6, 0]);
+      const obs = flattenObservation(engine, 2);
+      expect(Array.from(obs.slice(141, 145))).toEqual([0.5, 0, 0, 0]);
+      engine.step(ACTION_SUIT_START);
+      expect(engine.phase).toBe(Phase.PLAYING);
+      expect(engine.currentRoundBids).toEqual([0, 0, 6, 0]);
+    });
+
+    it("excludes a dealer's forced 5 and accumulates counters across rounds", () => {
+      // Round 1 (dealer 0): three passes, dealer forced to 5, goes set
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_BID_START); // forced 5
+      expect(engine.currentRoundBids).toEqual([5, 0, 0, 0]);
+      finishRound(engine, [2, 3]);
+      expect(engine.seatVoluntaryBids).toEqual([0, 0, 0, 0]);
+      expect(engine.seatAuctionsWon).toEqual([0, 0, 0, 0]);
+      expect(engine.seatSets).toEqual([0, 0, 0, 0]);
+      expect(engine.currentRoundBids).toEqual([-1, -1, -1, -1]);
+
+      // Round 2 (dealer 1): seat 2 bids 5, seat 3 overcalls 7 and makes it
+      expect(engine.dealer).toBe(1);
+      engine.step(ACTION_BID_START);     // seat 2: 5
+      engine.step(ACTION_BID_START + 2); // seat 3: 7
+      engine.step(ACTION_PASS);          // seat 0
+      engine.step(ACTION_PASS);          // seat 1 (dealer)
+      finishRound(engine, [1, 8]);
+      expect(engine.seatVoluntaryBids).toEqual([0, 0, 1, 1]);
+      expect(engine.seatBidSum).toEqual([0, 0, 5, 7]);
+      expect(engine.seatAuctionsWon).toEqual([0, 0, 0, 1]);
+      expect(engine.seatSets).toEqual([0, 0, 0, 0]);
+
+      // Round 3 (dealer 2): three passes, dealer CHOOSES 6 (voluntary) and goes set
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_PASS);
+      engine.step(ACTION_BID_START + 1);
+      finishRound(engine, [5, 2]);
+      expect(engine.seatVoluntaryBids).toEqual([0, 0, 2, 1]);
+      expect(engine.seatBidSum).toEqual([0, 0, 11, 7]);
+      expect(engine.seatAuctionsWon).toEqual([0, 0, 1, 1]);
+      expect(engine.seatSets).toEqual([0, 0, 1, 0]);
+      expect(engine.numberOfRoundsPlayed).toBe(3);
+
+      // Encoded features from seat 1's view: [me=1, LHO=2, partner=3, RHO=0]
+      const obs = flattenObservation(engine, 1);
+      const want = [-1, -1, -1, -1, 0, 0, 0, 2 / 4, 11 / 24, 1 / 2, 1 / 4, 7 / 12, 0, 0, 0, 0];
+      for (let k = 0; k < 16; k++) expect(obs[141 + k]).toBeCloseTo(want[k], 6);
+    });
+
+    it("clone() copies bid history independently", () => {
+      engine.step(ACTION_BID_START);
+      engine.seatVoluntaryBids = [1, 2, 3, 4];
+      engine.seatSets = [0, 1, 0, 1];
+      const c = engine.clone();
+      expect(c.currentRoundBids).toEqual(engine.currentRoundBids);
+      expect(c.seatVoluntaryBids).toEqual([1, 2, 3, 4]);
+      expect(c.seatSets).toEqual([0, 1, 0, 1]);
+      c.currentRoundBids[2] = 9;
+      c.seatVoluntaryBids[0] = 99;
+      c.seatBidSum[0] = 99;
+      c.seatAuctionsWon[0] = 99;
+      c.seatSets[0] = 99;
+      expect(engine.currentRoundBids[2]).toBe(-1);
+      expect(engine.seatVoluntaryBids[0]).toBe(1);
+      expect(engine.seatBidSum[0]).toBe(0);
+      expect(engine.seatAuctionsWon[0]).toBe(0);
+      expect(engine.seatSets[0]).toBe(0);
     });
   });
 });

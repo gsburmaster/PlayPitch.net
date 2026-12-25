@@ -114,7 +114,7 @@ class TestResetAndDeal(unittest.TestCase):
     def test_reset_all_shapes(self):
         env = VectorizedPitchEnv(8, torch.device("cpu"))
         obs = env.reset_all()
-        self.assertEqual(obs.shape, (8, 119))
+        self.assertEqual(obs.shape, (8, 161))
         self.assertTrue((env.phase == PHASE_BIDDING).all())
         self.assertFalse(env.done.any())
 
@@ -1034,20 +1034,39 @@ class TestNoValidPlayVectorized(unittest.TestCase):
         self.assertEqual(env.phase[0].item(), PHASE_BIDDING)
 
     def test_no_valid_play_mid_trick_does_not_end_round(self):
-        """Action 23 mid-trick (playing_iterator > 0) should NOT end round."""
+        """Action 23 mid-trick (card already played in trick) should NOT end round."""
         env = VectorizedPitchEnv(1, torch.device("cpu"))
         env.done[0] = False
         env.phase[0] = PHASE_PLAYING
         env.trump_suit[0] = 0
         env.current_player[0] = 1
         env.playing_iterator[0] = 1  # mid-trick
-        env.hands[0] = 0  # no cards
+        env.trick_cards[0, 0] = encode_card(0, 15)  # player 0 led Hearts Ace
+        env.trick_players[0, 0] = 0
+        env.hands[0] = 0  # no cards left
         env.current_bid[0] = 5
         env.current_high_bidder[0] = 0
 
         env.step(torch.tensor([23], dtype=torch.long))
-        # Should still be in playing phase (round not ended)
+        # Should still be in playing phase (round not ended mid-trick)
         self.assertEqual(env.phase[0].item(), PHASE_PLAYING)
+
+    def test_no_valid_play_empty_trick_iterator1_ends_round(self):
+        """Empty trick + no valid cards in any hand ends round even when playing_iterator == 1
+        (happens right after the last trick when the trick winner had no valid plays)."""
+        env = VectorizedPitchEnv(1, torch.device("cpu"), win_threshold=54)
+        env.done[0] = False
+        env.phase[0] = PHASE_PLAYING
+        env.trump_suit[0] = 0
+        env.current_player[0] = 1
+        env.playing_iterator[0] = 1  # winner was skipped, trick is still empty
+        env.hands[0] = 0
+        env.current_bid[0] = 5
+        env.current_high_bidder[0] = 0
+        env._create_and_shuffle_decks(torch.ones(1, dtype=torch.bool))
+
+        env.step(torch.tensor([23], dtype=torch.long))
+        self.assertEqual(env.phase[0].item(), PHASE_BIDDING)
 
     def test_has_valid_plays_does_not_end_round(self):
         """If any player has a valid card, round should not end on action 23."""
@@ -1407,7 +1426,7 @@ class TestGetObservationsReturnsTuple(unittest.TestCase):
         env = VectorizedPitchEnv(4, torch.device("cpu"))
         env.reset_all()
         obs, masks = env.get_observations()
-        self.assertEqual(obs.shape, (4, 119))
+        self.assertEqual(obs.shape, (4, 161))
         self.assertEqual(masks.shape, (4, 24))
         # Masks should be int8 (raw action mask)
         self.assertEqual(masks.dtype, torch.int8)
@@ -1416,15 +1435,411 @@ class TestGetObservationsReturnsTuple(unittest.TestCase):
         torch.testing.assert_close(masks, masks_direct)
 
     def test_obs_contains_mask_values(self):
-        """The last 24 values of obs should match the returned masks."""
+        """Columns 95:119 of obs should match the returned masks."""
         env = VectorizedPitchEnv(2, torch.device("cpu"))
         env.reset_all()
         obs, masks = env.get_observations()
-        # Last 24 columns of obs are the float mask
-        obs_mask = obs[:, -24:]
+        obs_mask = obs[:, 95:119]
         np.testing.assert_array_almost_equal(
             obs_mask.numpy(), masks.float().numpy(), decimal=4
         )
+
+
+class TestFullParity141AndRuleBot(unittest.TestCase):
+    """Strict step-by-step parity for 161-dim obs, pitch_env rewards, auto-burn, and rule_bot."""
+
+    def test_auto_burn_phase_1_5_parity(self):
+        """When a player has >6 valid trump cards after discard, auto-burn matches PitchEnv exactly."""
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=7)
+        # Craft hands where player 0 has 8 valid Hearts cards (mix of pointers & non-pointers)
+        py_env.dealer = 0
+        py_env.current_high_bidder = 0
+        py_env.current_player = 0
+        py_env.phase = Phase.CHOOSESUIT
+        py_env.current_bid = 7
+        py_env.hands[0] = [
+            Card(Suit.HEARTS, 15),   # A (1pt)
+            Card(Suit.HEARTS, 5),    # 5 (0pt) -> burn 2nd
+            Card(Suit.HEARTS, 3),    # 3 (3pt)
+            Card(Suit.HEARTS, 4),    # 4 (0pt) -> burn 1st
+            Card(Suit.HEARTS, 12),   # J (1pt)
+            Card(Suit.DIAMONDS, 12), # Off-J (1pt)
+            Card(None, 11),          # Joker (1pt)
+            Card(Suit.HEARTS, 2),    # 2 (1pt)
+            Card(Suit.CLUBS, 9),     # Non-trump -> discarded in phase 1
+        ]
+        # Craft player 1 with 7 ALL-POINT trump cards to test pointer burn tie-break
+        py_env.hands[1] = [
+            Card(Suit.HEARTS, 15),   # A (1pt)
+            Card(Suit.HEARTS, 3),    # 3 (3pt)
+            Card(Suit.HEARTS, 10),   # 10 (1pt)
+            Card(Suit.HEARTS, 12),   # J (1pt)
+            Card(Suit.DIAMONDS, 12), # Off-J (1pt)
+            Card(None, 11),          # Joker (1pt)
+            Card(Suit.HEARTS, 2),    # 2 (1pt, lowest rank -> burned!)
+        ]
+        vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, torch.device("cpu"))
+
+        py_obs, _, _, _, _ = py_env.step(19)  # choose Hearts
+        vec_obs, _, _ = vec_env.step(torch.tensor([19], dtype=torch.long))
+
+        # Exact hand parity including card order
+        for p in range(4):
+            py_codes = [encode_py_card(c) for c in py_env.hands[p]]
+            vec_codes = [int(c) for c in vec_env.hands[0, p].tolist() if c != 0]
+            self.assertEqual(py_codes, vec_codes, f"Auto-burn hand mismatch for player {p}")
+        np.testing.assert_allclose(flatten_observation(py_obs), vec_obs[0].numpy(), atol=1e-5)
+
+    def test_step_by_step_obs_and_reward_parity(self):
+        """Play 25 full games checking 161-dim obs and pitch_env rewards on EVERY step."""
+        for seed in range(25):
+            py_env = PitchEnv(win_threshold=54)
+            py_obs, _ = py_env.reset(seed=seed + 100)
+            vec_env = VectorizedPitchEnv.from_pitch_env(
+                py_env, 1, torch.device("cpu"), reward_mode="pitch_env"
+            )
+            rng = np.random.RandomState(seed + 5000)
+
+            for step in range(2500):
+                vec_obs, vec_mask = vec_env.get_observations()
+                py_flat = flatten_observation(py_obs)
+                np.testing.assert_allclose(
+                    py_flat, vec_obs[0].numpy(), atol=1e-5,
+                    err_msg=f"Obs mismatch seed={seed} step={step} phase={py_env.phase}"
+                )
+                np.testing.assert_array_equal(py_obs["action_mask"], vec_mask[0].numpy())
+
+                acting_team = py_env.current_player % 2
+                valid = np.where(py_obs["action_mask"] == 1)[0]
+                action = int(rng.choice(valid))
+
+                py_obs, py_r, py_done, _, _ = py_env.step(action, py_obs)
+                _, vec_r, vec_done = vec_env.step(torch.tensor([action], dtype=torch.long))
+
+                self.assertEqual(py_done, bool(vec_done[0].item()),
+                                 f"Done mismatch seed={seed} step={step}")
+                self.assertAlmostEqual(
+                    float(py_r), float(vec_r[0, acting_team].item()), places=4,
+                    msg=f"Reward mismatch seed={seed} step={step}"
+                )
+                if py_done:
+                    self.assertEqual(py_env._team_won(0), bool(vec_env.team_won(0)[0].item()))
+                    self.assertEqual(py_env._team_won(1), bool(vec_env.team_won(1)[0].item()))
+                    break
+
+                # Resync fresh deal when a new round starts (independent deck shuffles)
+                if py_env.phase == Phase.BIDDING and vec_env.phase[0].item() == PHASE_BIDDING and py_env.current_bid == 0 and py_env.current_player == (py_env.dealer + 1) % 4:
+                    vec_env.load_from_pitch_env(py_env)
+
+    def test_vectorized_rule_bot_exact_parity(self):
+        """vectorized_rule_bot_actions must match rule_bot.pick_action on 100% of moves."""
+        import rule_bot as rb
+        from vectorized_env import vectorized_rule_bot_actions
+
+        total_moves = 0
+        for seed in range(40):
+            py_env = PitchEnv(win_threshold=54)
+            py_env.reset(seed=seed + 200)
+            vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, torch.device("cpu"))
+
+            for step in range(2500):
+                py_action = rb.pick_action(py_env)
+                vec_action = int(vectorized_rule_bot_actions(vec_env)[0].item())
+                self.assertEqual(
+                    py_action, vec_action,
+                    f"Rule-bot mismatch seed={seed} step={step} phase={py_env.phase} "
+                    f"cp={py_env.current_player} py={py_action} vec={vec_action}"
+                )
+                total_moves += 1
+
+                _, _, py_done, _, _ = py_env.step(py_action)
+                _, _, vec_done = vec_env.step(torch.tensor([vec_action], dtype=torch.long))
+                self.assertEqual(py_done, bool(vec_done[0].item()))
+                if py_done:
+                    break
+                if py_env.phase == Phase.BIDDING and py_env.current_bid == 0 and py_env.current_player == (py_env.dealer + 1) % 4:
+                    vec_env.load_from_pitch_env(py_env)
+
+        self.assertGreater(total_moves, 3000)
+
+    def test_bidder_wins_tiebreak_when_trailing(self):
+        """If team 1 bids and hits threshold while trailing team 0 (58 vs 55), team 1 wins."""
+        env = VectorizedPitchEnv(1, torch.device("cpu"), win_threshold=54)
+        env.done[0] = False
+        env.phase[0] = PHASE_PLAYING
+        env.trump_suit[0] = 0
+        env.current_player[0] = 0
+        env.playing_iterator[0] = 0
+        env.current_bid[0] = 5
+        env.current_high_bidder[0] = 1  # Team 1 is bidder
+        env.scores[0, 0] = 53
+        env.scores[0, 1] = 50
+        env.round_scores[0, 0] = 5  # -> 58
+        env.round_scores[0, 1] = 5  # -> 55 (>= 54 as bidder -> Team 1 wins!)
+        env.hands[0] = 0
+
+        _, rewards, dones = env.step(torch.tensor([23], dtype=torch.long))
+        self.assertTrue(dones[0].item())
+        self.assertFalse(env.team_won(0)[0].item())
+        self.assertTrue(env.team_won(1)[0].item())
+        self.assertLess(rewards[0, 0].item(), 0.0)
+        self.assertGreater(rewards[0, 1].item(), 0.0)
+
+
+BID_HISTORY_ATTRS = ("current_round_bids", "seat_voluntary_bids", "seat_bid_sum",
+                     "seat_auctions_won", "seat_sets")
+CPU = torch.device("cpu")
+
+
+def _vec_history(vec_env, attr):
+    return [int(x) for x in getattr(vec_env, attr)[0].tolist()]
+
+
+class TestBidHistoryAndEndgame161(unittest.TestCase):
+    """Opponent bid-history features [141..156] and endgame features [157..160]."""
+
+    def _assert_history_equal(self, py_env, vec_env, attrs=BID_HISTORY_ATTRS, msg=""):
+        for attr in attrs:
+            self.assertEqual(list(getattr(py_env, attr)), _vec_history(vec_env, attr), f"{attr} {msg}")
+
+    def test_cross_round_counters_parity_before_resync(self):
+        """The vectorized counters must evolve exactly like PitchEnv's across round
+        boundaries. Compared after every step BEFORE re-syncing the new deal (which
+        would otherwise overwrite them)."""
+        rounds_ended = 0
+        total_sets = 0
+        for seed in range(30):
+            py_env = PitchEnv(win_threshold=54)
+            py_obs, _ = py_env.reset(seed=seed + 700)
+            vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU, reward_mode="pitch_env")
+            rng = np.random.RandomState(seed + 9000)
+            for step in range(3000):
+                action = int(rng.choice(np.where(py_obs["action_mask"] == 1)[0]))
+                rounds_before = py_env.number_of_rounds_played
+                py_obs, _, py_done, _, _ = py_env.step(action)
+                vec_obs, _, vec_done = vec_env.step(torch.tensor([action], dtype=torch.long))
+                self.assertEqual(py_done, bool(vec_done[0].item()))
+                msg = f"seed={seed} step={step}"
+                if py_done:
+                    # Counters are folded in before the game-end check in both engines.
+                    # (Only PitchEnv re-deals on the final round, so skip current_round_bids.)
+                    self._assert_history_equal(py_env, vec_env, BID_HISTORY_ATTRS[1:], msg)
+                    total_sets += sum(py_env.seat_sets)
+                    break
+                self._assert_history_equal(py_env, vec_env, msg=msg)
+                np.testing.assert_allclose(flatten_observation(py_obs)[141:], vec_obs[0, 141:].numpy(),
+                                           atol=1e-6, err_msg=msg)
+                if py_env.number_of_rounds_played != rounds_before:
+                    rounds_ended += 1
+                    vec_env.load_from_pitch_env(py_env)
+        self.assertGreater(rounds_ended, 100)
+        self.assertGreater(total_sets, 0)
+
+    def _end_round_both(self, py_env, vec_env, dealer, bids, current_bid, hb, round_scores):
+        """Set the same finished-round auction on both engines, then end the round."""
+        py_env.dealer = dealer
+        py_env.current_round_bids = list(bids)
+        py_env.current_bid = current_bid
+        py_env.current_high_bidder = hb
+        py_env.round_scores = list(round_scores)
+        vec_env.dealer[0] = dealer
+        vec_env.current_round_bids[0] = torch.tensor(bids, dtype=torch.int8)
+        vec_env.current_bid[0] = current_bid
+        vec_env.current_high_bidder[0] = hb
+        vec_env.round_scores[0] = torch.tensor(round_scores, dtype=torch.int8)
+        py_env._end_round()
+        vec_env._end_round(torch.tensor([True]))
+        self._assert_history_equal(py_env, vec_env)
+
+    def test_forced_dealer_5_excluded_and_counters_accumulate(self):
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=0)
+        vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU, reward_mode="pitch_env")
+
+        # (a) three passes, dealer 3 forced to 5 and set: nothing counts
+        self._end_round_both(py_env, vec_env, 3, [0, 0, 0, 5], 5, 3, [4, 2])
+        self.assertEqual(py_env.seat_voluntary_bids, [0, 0, 0, 0])
+        self.assertEqual(py_env.seat_auctions_won, [0, 0, 0, 0])
+        self.assertEqual(py_env.seat_sets, [0, 0, 0, 0])
+        self.assertEqual(py_env.current_round_bids, [-1, -1, -1, -1])
+
+        # (b) three passes, dealer 0 chooses 6 (not forced) and is set
+        self._end_round_both(py_env, vec_env, 0, [6, 0, 0, 0], 6, 0, [3, 2])
+        self.assertEqual(py_env.seat_voluntary_bids, [1, 0, 0, 0])
+        self.assertEqual(py_env.seat_bid_sum, [6, 0, 0, 0])
+        self.assertEqual(py_env.seat_auctions_won, [1, 0, 0, 0])
+        self.assertEqual(py_env.seat_sets, [1, 0, 0, 0])
+
+        # (c) seat 2 bids 5, seat 3 overcalls 7 and makes it, dealer 1 passes
+        self._end_round_both(py_env, vec_env, 1, [0, 0, 5, 7], 7, 3, [2, 8])
+        self.assertEqual(py_env.seat_voluntary_bids, [1, 0, 1, 1])
+        self.assertEqual(py_env.seat_bid_sum, [6, 0, 5, 7])
+        self.assertEqual(py_env.seat_auctions_won, [1, 0, 0, 1])
+        self.assertEqual(py_env.seat_sets, [1, 0, 0, 0])
+
+        # (d) seat 1 shoots the moon (11) and misses it (9 of 10)
+        self._end_round_both(py_env, vec_env, 2, [0, 11, 0, 0], 11, 1, [1, 9])
+        self.assertEqual(py_env.seat_voluntary_bids, [1, 1, 1, 1])
+        self.assertEqual(py_env.seat_bid_sum, [6, 11, 5, 7])
+        self.assertEqual(py_env.seat_auctions_won, [1, 1, 0, 1])
+        self.assertEqual(py_env.seat_sets, [1, 1, 0, 0])
+        self.assertEqual(py_env.number_of_rounds_played, 4)
+
+        # Encoded features, seat-relative from the new current player
+        cp = py_env.current_player
+        py_flat = flatten_observation(py_env._get_observation())
+        vec_obs, _ = vec_env.get_observations()
+        np.testing.assert_allclose(py_flat[141:], vec_obs[0, 141:].numpy(), atol=1e-6)
+        np.testing.assert_allclose(py_flat[141:145], -1.0)
+        for k in range(4):
+            seat = (cp + k) % 4
+            base = 145 + 3 * k
+            vb = py_env.seat_voluntary_bids[seat]
+            self.assertAlmostEqual(py_flat[base], vb / 5.0, places=6)
+            self.assertAlmostEqual(py_flat[base + 1], py_env.seat_bid_sum[seat] / (12.0 * max(vb, 1)), places=6)
+            self.assertAlmostEqual(py_flat[base + 2],
+                                   py_env.seat_sets[seat] / (py_env.seat_auctions_won[seat] + 1.0), places=6)
+
+    def test_current_round_bids_track_auction_and_persist(self):
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=3)
+        vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU, reward_mode="pitch_env")
+        first = py_env.current_player
+        for action in (10, 12, 10, 10):   # pass, bid 6, pass, pass (dealer)
+            py_env.step(action)
+            vec_env.step(torch.tensor([action], dtype=torch.long))
+            self._assert_history_equal(py_env, vec_env, ("current_round_bids",))
+        expected = [0] * 4
+        expected[(first + 1) % 4] = 6
+        self.assertEqual(py_env.current_round_bids, expected)
+        self.assertEqual(py_env.phase, Phase.CHOOSESUIT)
+        # Seat-relative view from the bidder (now to choose trump): me=6, then pass x3
+        py_flat = flatten_observation(py_env._get_observation())
+        np.testing.assert_allclose(py_flat[141:145], [0.5, 0.0, 0.0, 0.0], atol=1e-6)
+        vec_obs, _ = vec_env.get_observations()
+        np.testing.assert_allclose(py_flat[141:], vec_obs[0, 141:].numpy(), atol=1e-6)
+        py_env.step(19)
+        vec_env.step(torch.tensor([19], dtype=torch.long))
+        self.assertEqual(py_env.phase, Phase.PLAYING)
+        self.assertEqual(py_env.current_round_bids, expected)
+        self._assert_history_equal(py_env, vec_env, ("current_round_bids",))
+
+    def test_endgame_features_both_perspectives(self):
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=1)
+        cases = [
+            ([49, 50], 0, [5 / 54, 4 / 54, 0.5, 0.6]),
+            ([49, 50], 1, [4 / 54, 5 / 54, 0.6, 0.5]),
+            ([60, -5], 2, [0.0, 1.0, 1.0, 0.0]),
+            ([0, 0], 3, [1.0, 1.0, 0.0, 0.0]),
+        ]
+        for scores, cp, expected in cases:
+            py_env.scores = list(scores)
+            py_env.current_player = cp
+            vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU)
+            py_flat = flatten_observation(py_env._get_observation())
+            vec_obs, _ = vec_env.get_observations()
+            self.assertEqual(len(py_flat), 161)
+            np.testing.assert_allclose(py_flat[157:161], expected, atol=1e-6)
+            np.testing.assert_allclose(vec_obs[0, 157:161].numpy(), expected, atol=1e-6)
+
+    def test_endgame_reset_prob(self):
+        env = VectorizedPitchEnv(512, CPU, endgame_reset_prob=1.0)
+        env.reset_all()
+        self.assertTrue(((env.scores >= 40) & (env.scores <= 53)).all())
+        self.assertTrue(((env.scores[:, 0] - env.scores[:, 1]).abs() < 54).all())
+        env = VectorizedPitchEnv(512, CPU, endgame_reset_prob=0.5)
+        env.reset_all()
+        zero = (env.scores == 0).all(dim=1)
+        self.assertTrue(0 < int(zero.sum()) < 512)
+        self.assertTrue(((env.scores[~zero] >= 40) & (env.scores[~zero] <= 53)).all())
+        env = VectorizedPitchEnv(64, CPU)
+        env.reset_all()
+        self.assertTrue((env.scores == 0).all())
+
+    def test_repeat_interleave_and_concat_carry_history(self):
+        env = VectorizedPitchEnv(2, CPU, endgame_reset_prob=0.25)
+        env.reset_all()
+        env.seat_voluntary_bids[1] = torch.tensor([1, 2, 3, 4], dtype=torch.int16)
+        env.current_round_bids[1] = torch.tensor([0, 6, -1, -1], dtype=torch.int8)
+        rep = env.repeat_interleave(2)
+        self.assertEqual(rep.endgame_reset_prob, 0.25)
+        self.assertEqual(rep.seat_voluntary_bids[3].tolist(), [1, 2, 3, 4])
+        self.assertEqual(rep.current_round_bids[2].tolist(), [0, 6, -1, -1])
+        cat = VectorizedPitchEnv.concat([env, rep])
+        self.assertEqual(cat.N, 6)
+        self.assertEqual(cat.seat_voluntary_bids[5].tolist(), [1, 2, 3, 4])
+        o1, _ = rep.get_observations()
+        o2, _ = cat.get_observations()
+        torch.testing.assert_close(o1, o2[2:])
+
+
+class TestDiverseBidders(unittest.TestCase):
+
+    def test_normal_profile_is_exact_rule_bot(self):
+        from vectorized_env import vectorized_rule_bot_actions, vectorized_diverse_bot_actions, BID_PROFILE_NORMAL
+        env = VectorizedPitchEnv(64, CPU, reward_mode="pitch_env")
+        env.reset_all()
+        prof = torch.full((64,), BID_PROFILE_NORMAL, dtype=torch.int8)
+        for _ in range(600):
+            masks = env._get_action_mask()
+            a = vectorized_diverse_bot_actions(env, prof, masks)
+            self.assertTrue(torch.equal(a, vectorized_rule_bot_actions(env, masks=masks)))
+            env.step(a)
+            env.reset_done()
+
+    def test_all_profiles_legal_and_per_seat_profiles(self):
+        from vectorized_env import vectorized_diverse_bot_actions, NUM_BID_PROFILES
+        N = 8 * NUM_BID_PROFILES
+        env = VectorizedPitchEnv(N, CPU, reward_mode="pitch_env", endgame_reset_prob=0.5)
+        env.reset_all()
+        per_game = torch.arange(N) % NUM_BID_PROFILES
+        per_seat = torch.randint(0, NUM_BID_PROFILES, (N, 4), dtype=torch.int8)
+        bids_by_profile = torch.zeros(NUM_BID_PROFILES)
+        for step in range(800):
+            masks = env._get_action_mask()
+            prof = per_game if step % 2 == 0 else per_seat
+            a = vectorized_diverse_bot_actions(env, prof, masks)
+            self.assertTrue((masks.gather(1, a.unsqueeze(1)) == 1).all())
+            if step % 2 == 0:
+                is_bid = (env.phase == PHASE_BIDDING) & (a >= 11)
+                bids_by_profile.index_add_(0, per_game[is_bid], torch.ones(int(is_bid.sum())))
+            env.step(a)
+            env.reset_done()
+        # Aggressive styles bid more than normal, normal more than passive
+        self.assertGreater(bids_by_profile[2], bids_by_profile[0])
+        self.assertGreater(bids_by_profile[4], bids_by_profile[0])
+        self.assertGreater(bids_by_profile[0], bids_by_profile[1])
+
+    def test_crafted_profile_bids(self):
+        from vectorized_env import vectorized_diverse_bot_actions, NUM_BID_PROFILES
+        # 4 trump points in hearts (A, J, 10, 2) + junk spades
+        weak = [(0, 15), (0, 12), (0, 10), (0, 2), (3, 4), (3, 5), (3, 6), (3, 7), (3, 8)]
+        # 7 points: add the 3 of hearts
+        strong = [(0, 15), (0, 12), (0, 10), (0, 2), (0, 3), (3, 5), (3, 6), (3, 7), (3, 8)]
+
+        def acts(hand, current_bid, scores=(0, 0)):
+            env = VectorizedPitchEnv(NUM_BID_PROFILES, CPU)
+            env.reset_all()
+            env.dealer[:] = 3
+            env.current_player[:] = 0
+            env.current_bid[:] = current_bid
+            env.scores[:] = torch.tensor(scores, dtype=torch.int16)
+            env.hands[:, 0] = 0
+            for i, (su, r) in enumerate(hand):
+                env.hands[:, 0, i] = encode_card(su, r)
+            return vectorized_diverse_bot_actions(env, torch.arange(NUM_BID_PROFILES)).tolist()
+
+        # profiles: NORMAL, PASSIVE, AGGRO_1, AGGRO_2, MANIAC, ENDGAME_AGGRO
+        self.assertEqual(acts(weak, 0), [10, 10, 11, 11, 11, 10])
+        self.assertEqual(acts(weak, 0, scores=(45, 10)), [10, 10, 11, 11, 11, 11])
+        self.assertEqual(acts(weak, 5), [10, 10, 10, 12, 12, 10])
+        self.assertEqual(acts(weak, 5, scores=(10, 44)), [10, 10, 10, 12, 12, 12])
+        self.assertEqual(acts(weak, 7), [10, 10, 10, 10, 10, 10])
+        self.assertEqual(acts(strong, 0), [13, 12, 11, 11, 11, 13])
+        self.assertEqual(acts(strong, 7), [10, 10, 14, 14, 14, 10])
+        self.assertEqual(acts(strong, 7, scores=(50, 50)), [10, 10, 14, 14, 14, 14])
 
 
 if __name__ == "__main__":

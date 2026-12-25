@@ -10,7 +10,7 @@ class PPOConfig:
     device: str = "auto"
 
     # Network
-    input_dim: int = 141       # 129 base obs + 12 per-suit bid_features
+    input_dim: int = 161       # 129 base + 12 bid_features + 16 bid_history_features + 4 endgame_features
     output_dim: int = 24
     lstm_hidden: int = 128     # backbone width (LSTM hidden, or MLP width if use_lstm=False)
     head_hidden: int = 64
@@ -32,7 +32,10 @@ class PPOConfig:
     mini_batch_size: int = 256
 
     # Rollout collection
+    vectorized: bool = False   # True → GPU-native VectorizedPitchEnv (orders of magnitude faster on CUDA)
     rollout_steps: int = 256   # team-0 steps per env per rollout
+    diverse_bidders: bool = False      # team-1 bids with per-env BID_PROFILE_* styles (vectorized only)
+    endgame_reset_prob: float = 0.0    # fraction of game resets starting near 54-54 (vectorized only)
     num_envs: int = 64
     bptt_chunk: int = 32       # chunk length for BPTT in PPO update
 

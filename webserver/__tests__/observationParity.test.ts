@@ -20,6 +20,12 @@ interface Rec {
   scores: number[];
   roundScores: number[];
   playerCardsTaken: number[];
+  currentRoundBids: number[];
+  seatVoluntaryBids: number[];
+  seatBidSum: number[];
+  seatAuctionsWon: number[];
+  seatSets: number[];
+  tag?: string;
   hands: CardRec[][];
   playedCards: CardRec[];
   currentTrick: TrickRec[];
@@ -54,13 +60,18 @@ function buildEngine(rec: Rec): PitchEngine {
   e.trumpSuit = rec.trumpSuit as Suit | null;
   e.phase = rec.phase as Phase;
   e.numberOfRoundsPlayed = rec.numberOfRoundsPlayed;
+  e.currentRoundBids = [...rec.currentRoundBids];
+  e.seatVoluntaryBids = [...rec.seatVoluntaryBids];
+  e.seatBidSum = [...rec.seatBidSum];
+  e.seatAuctionsWon = [...rec.seatAuctionsWon];
+  e.seatSets = [...rec.seatSets];
   return e;
 }
 
 describe("observation parity (TS flattenObservation vs Python golden vectors)", () => {
   it("loaded a non-trivial fixture covering all phases", () => {
     expect(records.length).toBeGreaterThan(50);
-    expect(records[0].expected.length).toBe(141);
+    expect(records[0].expected.length).toBe(161);
     expect(new Set(records.map((r) => r.phase))).toEqual(new Set([0, 1, 2]));
   });
 
@@ -70,8 +81,8 @@ describe("observation parity (TS flattenObservation vs Python golden vectors)", 
     for (let i = 0; i < records.length; i++) {
       const rec = records[i];
       const got = flattenObservation(buildEngine(rec), rec.seat);
-      expect(got.length).toBe(141);
-      for (let k = 0; k < 141; k++) {
+      expect(got.length).toBe(161);
+      for (let k = 0; k < 161; k++) {
         if (Math.abs(got[k] - rec.expected[k]) >= 1e-4) {
           mismatches++;
           if (!firstMismatch) {
@@ -99,5 +110,32 @@ describe("observation parity (TS flattenObservation vs Python golden vectors)", 
     const c = flattenObservation(buildEngine(canWinCase), canWinCase.seat);
     expect(p[F5]).toBe(1);
     expect(c[F4]).toBe(1);
+  });
+
+  it("matches the crafted bid-history (forced dealer 5) and near-54 endgame records", () => {
+    const byTag = (tag: string) => {
+      const r = records.find((x) => x.tag === tag);
+      expect(r, tag).toBeDefined();
+      return r!;
+    };
+    // Round 1's forced dealer 5 is excluded; round 2's voluntary 7 (set) counts.
+    const hist = byTag("bid_history_forced5");
+    expect(hist.seatVoluntaryBids.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(hist.seatAuctionsWon.reduce((a, b) => a + b, 0)).toBe(1);
+    // 49-50 from each team: points-to-win and final-10 ramps swap sides.
+    const e0 = byTag("endgame_seat0");
+    const e1 = byTag("endgame_seat1");
+    for (const [rec, mine, opp] of [[e0, 49, 50], [e1, 50, 49]] as const) {
+      const got = flattenObservation(buildEngine(rec), rec.seat);
+      const want = [(54 - mine) / 54, (54 - opp) / 54, (mine - 44) / 10, (opp - 44) / 10];
+      for (let k = 0; k < 4; k++) {
+        expect(rec.expected[157 + k]).toBeCloseTo(want[k], 5);
+        expect(got[157 + k]).toBeCloseTo(want[k], 5);
+      }
+    }
+    for (const rec of [hist, e0, e1]) {
+      const got = flattenObservation(buildEngine(rec), rec.seat);
+      for (let k = 141; k < 161; k++) expect(got[k]).toBeCloseTo(rec.expected[k], 5);
+    }
   });
 });

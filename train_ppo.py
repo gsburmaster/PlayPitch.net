@@ -28,6 +28,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 from config_ppo import PPOConfig
 from pitch_env import PitchEnv
 from train import PitchEnvWrapper, flatten_observation
+from vectorized_env import (
+    VectorizedPitchEnv, vectorized_rule_bot_actions, vectorized_diverse_bot_actions,
+    NUM_BID_PROFILES, PHASE_PLAYING,
+)
 import rule_bot as rb
 
 
@@ -61,10 +65,16 @@ class RunningMeanStd:
         self.var = 1.0
         self.count = 1e-4
 
-    def update(self, x: np.ndarray) -> None:
-        batch_mean = float(x.mean())
-        batch_var = float(x.var())
-        batch_count = x.size
+    def update(self, x) -> None:
+        if torch.is_tensor(x):
+            xf = x.detach().float()
+            batch_mean = float(xf.mean().item())
+            batch_var = float(xf.var(unbiased=False).item())
+            batch_count = xf.numel()
+        else:
+            batch_mean = float(x.mean())
+            batch_var = float(x.var())
+            batch_count = x.size
         delta = batch_mean - self.mean
         total = self.count + batch_count
         new_mean = self.mean + delta * batch_count / total
@@ -103,7 +113,7 @@ class PPOActorCritic(nn.Module):
     Phase routing: both heads run, output selected by phase_index in obs.
     """
 
-    def __init__(self, input_dim: int = 141, output_dim: int = 24,
+    def __init__(self, input_dim: int = 161, output_dim: int = 24,
                  lstm_hidden: int = 128, head_hidden: int = 64,
                  multi_head: bool = True, phase_index: int = 89,
                  use_lstm: bool = True):
@@ -220,6 +230,25 @@ class PPOActorCritic(nn.Module):
         new.bid_head.load_state_dict(old_model.actor.state_dict())
         new.play_head.load_state_dict(old_model.actor.state_dict())
         return new
+
+
+def expand_ppo_input_dim(state_dict: dict, new_input_dim: int) -> dict:
+    """Zero-pad a narrower checkpoint (e.g. 141-dim) to `new_input_dim` inputs:
+    LayerNorm weight -> 1, bias -> 0, first-Linear columns -> 0. The new features
+    start with zero weight, but note LayerNorm statistics now span all inputs, so
+    outputs are close to (not bit-identical with) the narrow model's."""
+    out = dict(state_dict)
+    for prefix in ("", "v_"):              # v_ = AZNet's separate value trunk
+        w = out.get(f"{prefix}norm.weight")
+        if w is None or w.shape[0] >= new_input_dim:
+            continue
+        pad = new_input_dim - w.shape[0]
+        out[f"{prefix}norm.weight"] = torch.cat([w, w.new_ones(pad)])
+        b = out[f"{prefix}norm.bias"]
+        out[f"{prefix}norm.bias"] = torch.cat([b, b.new_zeros(pad)])
+        pw = out[f"{prefix}proj.weight"]
+        out[f"{prefix}proj.weight"] = torch.cat([pw, pw.new_zeros(pw.shape[0], pad)], dim=1)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +386,101 @@ def pretrain_behavioral_cloning(
     print(f"[BC] Pretrain complete. Final accuracy: {acc:.3f}")
 
 
+def pretrain_behavioral_cloning_vectorized(
+    agent: "PPOActorCritic",
+    config: "PPOConfig",
+    device: torch.device,
+) -> None:
+    """GPU-vectorized behavioral cloning for feedforward models (`use_lstm=False`).
+
+    Collects `config.bc_games` full 54-point rule-bot self-play games in parallel
+    on `device` using VectorizedPitchEnv + vectorized_rule_bot_actions, then trains
+    flat mini-batches on `device`. Falls back to sequential BC when `use_lstm=True`.
+    """
+    if config.use_lstm:
+        pretrain_behavioral_cloning(agent, config, device)
+        return
+
+    t0 = time.time()
+    n_envs = min(max(config.num_envs, 256), max(config.bc_games, 1))
+    print(f"[BC-VEC] Collecting {config.bc_games} rule-bot self-play games "
+          f"across {n_envs} vectorized envs on {device}...")
+
+    env = VectorizedPitchEnv(n_envs, device, win_threshold=54, reward_mode="pitch_env")
+    obs, masks = env.get_observations() if not env.done.all() else (env.reset_all(), None)
+    if masks is None:
+        masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+
+    obs_chunks: List[torch.Tensor] = []
+    act_chunks: List[torch.Tensor] = []
+    mask_chunks: List[torch.Tensor] = []
+    games_done = 0
+
+    while games_done < config.bc_games:
+        actions = vectorized_rule_bot_actions(env, masks=masks)
+        obs_chunks.append(obs.cpu())
+        act_chunks.append(actions.cpu())
+        mask_chunks.append((masks == 1).cpu())
+
+        obs, _, dones = env.step(actions)
+        if dones.any():
+            games_done += int(dones.sum().item())
+            env.reset_done()
+            obs, masks = env.get_observations()
+        else:
+            masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+
+    obs_all = torch.cat(obs_chunks, dim=0)
+    act_all = torch.cat(act_chunks, dim=0)
+    mask_all = torch.cat(mask_chunks, dim=0)
+    N_total = obs_all.shape[0]
+    print(f"[BC-VEC] Collected {games_done} games ({N_total} samples) in {time.time() - t0:.1f}s. "
+          f"Training {config.bc_epochs} epochs on {device}...")
+
+    opt = torch.optim.Adam(agent.parameters(), lr=config.bc_lr)
+    batch_size = max(config.bc_batch_size, 1024)
+    obs_dev = obs_all.to(device)
+    act_dev = act_all.to(device)
+    mask_dev = mask_all.to(device)
+    zero_h = torch.zeros(1, batch_size, config.lstm_hidden, device=device)
+    zero_c = torch.zeros(1, batch_size, config.lstm_hidden, device=device)
+
+    agent.train()
+    acc = 0.0
+    for epoch in range(config.bc_epochs):
+        perm = torch.randperm(N_total, device=device)
+        total_loss = 0.0
+        total_correct = 0
+        n_batches = 0
+        for start in range(0, N_total, batch_size):
+            idx = perm[start:start + batch_size]
+            B = idx.numel()
+            o = obs_dev[idx].unsqueeze(1)
+            a = act_dev[idx]
+            m = mask_dev[idx]
+            h = zero_h[:, :B]
+            c = zero_c[:, :B]
+
+            logits, _, _, _ = agent(o, h, c)
+            logits = logits[:, 0].masked_fill(~m, -1e8)
+            loss = F.cross_entropy(logits, a)
+
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(agent.parameters(), 1.0)
+            opt.step()
+
+            total_correct += int((logits.argmax(dim=-1) == a).sum().item())
+            total_loss += loss.item()
+            n_batches += 1
+
+        acc = total_correct / max(N_total, 1)
+        avg_loss = total_loss / max(n_batches, 1)
+        print(f"  [BC-VEC epoch {epoch+1}/{config.bc_epochs}] loss={avg_loss:.4f} acc={acc:.3f}")
+
+    print(f"[BC-VEC] Pretrain complete in {time.time() - t0:.1f}s. Final accuracy: {acc:.3f}")
+
+
 # ---------------------------------------------------------------------------
 # Rollout Buffer
 # ---------------------------------------------------------------------------
@@ -364,34 +488,50 @@ def pretrain_behavioral_cloning(
 class RolloutBuffer:
     """Stores T×N team-0 transitions for PPO update."""
 
-    def __init__(self, T: int, N: int, input_dim: int, output_dim: int, lstm_hidden: int):
+    def __init__(
+        self,
+        T: int,
+        N: int,
+        input_dim: int,
+        output_dim: int,
+        lstm_hidden: int,
+        device: torch.device = torch.device("cpu"),
+    ):
         self.T = T
         self.N = N
-        self.obs      = torch.zeros(T, N, input_dim)
-        self.actions  = torch.zeros(T, N, dtype=torch.int64)
-        self.log_probs = torch.zeros(T, N)
-        self.rewards  = torch.zeros(T, N)
-        self.dones    = torch.zeros(T, N, dtype=torch.bool)
-        self.values   = torch.zeros(T, N)
-        self.masks    = torch.zeros(T, N, output_dim)
+        self.device = device
+        self.obs       = torch.zeros(T, N, input_dim, device=device)
+        self.actions   = torch.zeros(T, N, dtype=torch.int64, device=device)
+        self.log_probs = torch.zeros(T, N, device=device)
+        self.rewards   = torch.zeros(T, N, device=device)
+        self.dones     = torch.zeros(T, N, dtype=torch.bool, device=device)
+        self.values    = torch.zeros(T, N, device=device)
+        self.masks     = torch.zeros(T, N, output_dim, device=device)
         # LSTM states at collection time (truncated BPTT initial states)
-        self.h_starts = torch.zeros(T, N, 1, lstm_hidden)   # stored as (1, hidden)
-        self.c_starts = torch.zeros(T, N, 1, lstm_hidden)
+        self.h_starts  = torch.zeros(T, N, 1, lstm_hidden, device=device)
+        self.c_starts  = torch.zeros(T, N, 1, lstm_hidden, device=device)
 
     def compute_gae(
         self,
-        last_values: np.ndarray,  # (N,)
-        last_dones: np.ndarray,   # (N,) bool
+        last_values,              # (N,) np.ndarray or torch.Tensor
+        last_dones,               # (N,) bool np.ndarray or torch.Tensor
         gamma: float,
         lam: float,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Returns advantages (T,N) and returns (T,N) via GAE."""
         T, N = self.T, self.N
-        last_val_t  = torch.from_numpy(last_values).float()   # (N,)
-        last_done_t = torch.from_numpy(last_dones.astype(np.float32))  # (N,)
+        dev = self.obs.device
+        if torch.is_tensor(last_values):
+            last_val_t = last_values.to(dev, dtype=torch.float32)
+        else:
+            last_val_t = torch.from_numpy(last_values).to(dev, dtype=torch.float32)
+        if torch.is_tensor(last_dones):
+            last_done_t = last_dones.to(dev, dtype=torch.float32)
+        else:
+            last_done_t = torch.from_numpy(last_dones.astype(np.float32)).to(dev)
 
-        advantages = torch.zeros(T, N)
-        last_gae = torch.zeros(N)
+        advantages = torch.zeros(T, N, device=dev)
+        last_gae = torch.zeros(N, device=dev)
 
         for t in reversed(range(T)):
             if t == T - 1:
@@ -450,6 +590,7 @@ def load_opponent_net(
         use_lstm=config.use_lstm,
     ).to(device)
     ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt["model_state"] = expand_ppo_input_dim(ckpt["model_state"], config.input_dim)
     # Handle single-head → multi-head upgrade
     saved_keys = set(ckpt["model_state"].keys())
     if "actor.0.weight" in saved_keys and config.multi_head:
@@ -676,6 +817,207 @@ class PitchRolloutCollector:
         return buf, last_values, last_dones
 
 
+class VectorizedPitchRolloutCollector:
+    """GPU-native rollout collector backed by VectorizedPitchEnv.
+
+    Steps all N games simultaneously in pure tensor ops — zero per-env Python
+    loops and zero GPU<->CPU transfers during rollout collection. Supports both
+    vectorized rule-bot opponents (with optional noise) and GPU neural self-play
+    / pool opponents, plus both feedforward and per-seat LSTM networks.
+    """
+
+    def __init__(self, N: int, config: PPOConfig, device: torch.device):
+        self.N = N
+        self.config = config
+        self.device = device
+        self.env: Optional[VectorizedPitchEnv] = None
+        H = config.lstm_hidden
+        self.h_seats = torch.zeros(N, 4, H, device=device)
+        self.c_seats = torch.zeros(N, 4, H, device=device)
+
+    def reset_envs(self, threshold: int) -> None:
+        self.env = VectorizedPitchEnv(
+            self.N, self.device, win_threshold=threshold, reward_mode="pitch_env",
+            endgame_reset_prob=self.config.endgame_reset_prob,
+        )
+        self.env.reset_all()
+        self.h_seats.zero_()
+        self.c_seats.zero_()
+        # diverse_bidders: per-env team-1 bidding style, and whether team-1 card play
+        # is neural (self-play/pool net, or the agent itself in rule-bot rollouts)
+        self.bid_profiles = torch.randint(0, NUM_BID_PROFILES, (self.N,), dtype=torch.int8, device=self.device)
+        self.neural_play = torch.rand(self.N, device=self.device) < 0.5
+
+    def _resample_opponents(self, mask: torch.Tensor) -> None:
+        n = self.N
+        self.bid_profiles = torch.where(
+            mask, torch.randint(0, NUM_BID_PROFILES, (n,), dtype=torch.int8, device=self.device), self.bid_profiles)
+        self.neural_play = torch.where(mask, torch.rand(n, device=self.device) < 0.5, self.neural_play)
+
+    def collect(
+        self,
+        agent: PPOActorCritic,
+        T: int,
+        threshold: int,
+        noise: float = 0.0,
+        opp_net: Optional[PPOActorCritic] = None,
+    ) -> Tuple[RolloutBuffer, torch.Tensor, torch.Tensor]:
+        """Collect T team-0 steps per env on `self.device`."""
+        cfg = self.config
+        device = self.device
+        N = self.N
+
+        if self.env is None or self.env.win_threshold != threshold:
+            self.reset_envs(threshold)
+
+        buf = RolloutBuffer(T, N, cfg.input_dim, cfg.output_dim, cfg.lstm_hidden, device=device)
+        step_count = torch.zeros(N, dtype=torch.long, device=device)
+        has_open_step = torch.zeros(N, dtype=torch.bool, device=device)
+        pre_reward = torch.zeros(N, dtype=torch.float32, device=device)
+
+        obs, masks = self.env.get_observations()
+        agent.eval()
+        if opp_net is not None:
+            opp_net.eval()
+
+        reward_scale = cfg.reward_scale
+
+        while True:
+            cp = self.env.current_player.long()
+            is_t0 = (cp % 2) == 0
+            is_t1 = ~is_t0
+
+            need_t0 = (step_count < T) & is_t0
+            need_t1 = ((step_count < T) | has_open_step) & is_t1
+            active = need_t0 | need_t1
+            if not active.any():
+                break
+
+            actions = torch.zeros(N, dtype=torch.long, device=device)
+
+            # Team-0 batched inference on device
+            if need_t0.any():
+                idx0 = torch.where(need_t0)[0]
+                obs0 = obs[idx0].unsqueeze(1)            # (B0, 1, D)
+                mask0 = masks[idx0] == 1                 # (B0, 24)
+                s0 = cp[idx0]
+                h0 = self.h_seats[idx0, s0].unsqueeze(0)  # (1, B0, H)
+                c0 = self.c_seats[idx0, s0].unsqueeze(0)
+
+                with torch.no_grad():
+                    logits0, vals0, h0_out, c0_out = agent(obs0, h0, c0)
+
+                logits0 = logits0[:, 0].masked_fill(~mask0, -1e8)
+                dist0 = Categorical(logits=logits0)
+                act0 = dist0.sample()
+                lp0 = dist0.log_prob(act0)
+                val0 = vals0[:, 0]
+
+                t0 = step_count[idx0]
+                buf.obs[t0, idx0] = obs[idx0]
+                buf.actions[t0, idx0] = act0
+                buf.log_probs[t0, idx0] = lp0
+                buf.values[t0, idx0] = val0
+                buf.masks[t0, idx0] = masks[idx0].float()
+                if cfg.use_lstm:
+                    buf.h_starts[t0, idx0, 0] = h0[0]
+                    buf.c_starts[t0, idx0, 0] = c0[0]
+                    self.h_seats[idx0, s0] = h0_out[0]
+                    self.c_seats[idx0, s0] = c0_out[0]
+
+                # Attach any pre-first-step reward accumulated during opening team-1 turns
+                buf.rewards[t0, idx0] += pre_reward[idx0]
+                pre_reward[idx0] = 0.0
+
+                actions[idx0] = act0
+                step_count[idx0] += 1
+                has_open_step[idx0] = True
+
+            # Team-1 batched opponent on device (neural self-play/pool or GPU rule bot).
+            # diverse_bidders: BIDDING/CHOOSESUIT from the env's bidding profile (rule-bot
+            # suit choice); card play neural on neural_play envs, else rule bot / opp_net.
+            if need_t1.any():
+                if cfg.diverse_bidders:
+                    playing = self.env.phase == PHASE_PLAYING
+                    if opp_net is not None:
+                        use_div = need_t1 & ~playing & self.neural_play
+                        use_net = need_t1 & ~use_div
+                    else:
+                        use_div = need_t1 & ~playing
+                        use_net = need_t1 & playing & self.neural_play
+                else:
+                    use_div = torch.zeros_like(need_t1)
+                    use_net = need_t1 if opp_net is not None else torch.zeros_like(need_t1)
+                use_rb = need_t1 & ~use_net & ~use_div
+                net1 = opp_net if opp_net is not None else agent
+
+                if use_net.any():
+                    idx1 = torch.where(use_net)[0]
+                    obs1 = obs[idx1].unsqueeze(1)
+                    mask1 = masks[idx1] == 1
+                    s1 = cp[idx1]
+                    h1 = self.h_seats[idx1, s1].unsqueeze(0)
+                    c1 = self.c_seats[idx1, s1].unsqueeze(0)
+                    with torch.no_grad():
+                        logits1, _, h1_out, c1_out = net1(obs1, h1, c1)
+                    act1 = logits1[:, 0].masked_fill(~mask1, -1e8).argmax(dim=-1)
+                    actions[idx1] = act1
+                    if cfg.use_lstm:
+                        self.h_seats[idx1, s1] = h1_out[0]
+                        self.c_seats[idx1, s1] = c1_out[0]
+                if use_rb.any():
+                    rb_act = vectorized_rule_bot_actions(self.env, masks=masks, noise=noise)
+                    actions = torch.where(use_rb, rb_act, actions)
+                if use_div.any():
+                    div_act = vectorized_diverse_bot_actions(self.env, self.bid_profiles, masks=masks)
+                    actions = torch.where(use_div, div_act, actions)
+
+            obs, rewards_2, dones = self.env.step(actions, active_mask=active)
+            r0 = rewards_2[:, 0] * reward_scale
+
+            # Attribute reward to team-0's open step (or pre_reward if before first team-0 turn)
+            open_active = active & has_open_step
+            if open_active.any():
+                idx_oa = torch.where(open_active)[0]
+                buf.rewards[step_count[idx_oa] - 1, idx_oa] += r0[idx_oa]
+            pre_active = active & ~has_open_step
+            if pre_active.any():
+                pre_reward = torch.where(pre_active, pre_reward + r0, pre_reward)
+
+            stepped_done = active & dones
+            if stepped_done.any():
+                done_open = stepped_done & has_open_step
+                if done_open.any():
+                    idx_do = torch.where(done_open)[0]
+                    buf.dones[step_count[idx_do] - 1, idx_do] = True
+                has_open_step[stepped_done] = False
+                pre_reward[stepped_done] = 0.0
+                if cfg.use_lstm:
+                    self.h_seats[stepped_done] = 0
+                    self.c_seats[stepped_done] = 0
+                self._resample_opponents(stepped_done)
+                self.env.reset_done()
+                obs, masks = self.env.get_observations()
+            else:
+                masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+
+        # Bootstrap values for non-terminal final states (all sitting at team-0 turn)
+        last_dones = ~has_open_step
+        last_values = torch.zeros(N, device=device)
+        if has_open_step.any():
+            idx_v = torch.where(has_open_step)[0]
+            s_v = self.env.current_player[idx_v].long()
+            with torch.no_grad():
+                _, vals_v, _, _ = agent(
+                    obs[idx_v].unsqueeze(1),
+                    self.h_seats[idx_v, s_v].unsqueeze(0),
+                    self.c_seats[idx_v, s_v].unsqueeze(0),
+                )
+            last_values[idx_v] = vals_v[:, 0]
+
+        return buf, last_values, last_dones
+
+
 # ---------------------------------------------------------------------------
 # PPO Trainer
 # ---------------------------------------------------------------------------
@@ -745,102 +1087,156 @@ class PPOTrainer:
 
         total_chunks = N * n_chunks
 
-        total_loss = total_pg = total_val = total_ent = 0.0
+        total_loss = torch.zeros((), device=self.device)
+        total_pg   = torch.zeros((), device=self.device)
+        total_val  = torch.zeros((), device=self.device)
+        total_ent  = torch.zeros((), device=self.device)
         n_updates = 0
 
-        # Save weight backup for NaN recovery (state_dict() returns cloned tensors)
-        self._weight_backup = self.net.state_dict()
+        # Save cloned weight backup for NaN recovery
+        self._weight_backup = {k: v.detach().clone() for k, v in self.net.state_dict().items()}
 
-        chunks_per_mb = max(1, mini_batch_size // L)
-
+        use_lstm = getattr(self.net, "use_lstm", True)
         self.net.train()
-        for _ in range(ppo_epochs):
-            chunk_perm = torch.randperm(total_chunks)
-            for mb_start in range(0, total_chunks, chunks_per_mb):
-                mb_idx = chunk_perm[mb_start:mb_start + chunks_per_mb]
-                B = mb_idx.numel()
-                if B == 0:
-                    continue
 
-                # Decode: mb_idx → (chunk_idx, env_idx)
-                chunk_ids = mb_idx // N
-                env_ids   = mb_idx % N
+        if not use_lstm:
+            # Fast feedforward path: flat (T*N, ...) batches with zero per-minibatch CUDA syncs
+            TN = T * N
+            obs_f    = obs_chunked.reshape(TN, D)
+            act_f    = act_chunked.reshape(TN)
+            old_lp_f = old_lp_chunked.reshape(TN)
+            adv_f    = adv_chunked.reshape(TN)
+            ret_f    = ret_chunked.reshape(TN)
+            old_v_f  = old_vals_chunked.reshape(TN)
+            mask_f   = mask_chunked.reshape(TN, A)
+            zero_h   = torch.zeros(1, mini_batch_size, H, device=self.device)
+            zero_c   = torch.zeros(1, mini_batch_size, H, device=self.device)
 
-                # Vectorized gather: (B, L, ...)
-                obs_mb    = obs_chunked[chunk_ids, :, env_ids]       # (B, L, D)
-                act_mb    = act_chunked[chunk_ids, :, env_ids]       # (B, L)
-                old_lp_mb = old_lp_chunked[chunk_ids, :, env_ids]    # (B, L)
-                adv_mb    = adv_chunked[chunk_ids, :, env_ids]       # (B, L)
-                ret_mb    = ret_chunked[chunk_ids, :, env_ids]       # (B, L)
-                old_v_mb  = old_vals_chunked[chunk_ids, :, env_ids]  # (B, L)
-                mask_mb   = mask_chunked[chunk_ids, :, env_ids]      # (B, L, A)
+            for _ in range(ppo_epochs):
+                perm = torch.randperm(TN, device=self.device)
+                for mb_start in range(0, TN, mini_batch_size):
+                    mb = perm[mb_start:mb_start + mini_batch_size]
+                    B = mb.numel()
+                    if B == 0:
+                        continue
+                    logits_raw, vals_raw, _, _ = self.net(
+                        obs_f[mb].unsqueeze(1), zero_h[:, :B], zero_c[:, :B]
+                    )
+                    logits_masked = logits_raw[:, 0].clamp(-20, 20).masked_fill(~mask_f[mb], -1e8)
+                    vals_flat = vals_raw[:, 0]
 
-                h_mb = h_chunked[chunk_ids, env_ids].permute(1, 0, 2)  # (1, B, H)
-                c_mb = c_chunked[chunk_ids, env_ids].permute(1, 0, 2)
+                    dist    = Categorical(logits=logits_masked)
+                    new_lp  = dist.log_prob(act_f[mb])
+                    entropy = dist.entropy()
 
-                # Forward: BPTT across L steps
-                logits_raw, vals_raw, _, _ = self.net(obs_mb, h_mb, c_mb)
+                    ratio    = torch.exp(new_lp - old_lp_f[mb])
+                    adv_mb   = adv_f[mb]
+                    pg_loss  = torch.max(
+                        -adv_mb * ratio,
+                        -adv_mb * torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps),
+                    ).mean()
 
-                if torch.isnan(logits_raw).any():
-                    continue
+                    ret_mb = ret_f[mb]
+                    old_v  = old_v_f[mb]
+                    vals_clipped = old_v + torch.clamp(vals_flat - old_v, -self.clip_eps, self.clip_eps)
+                    val_loss = torch.max(F.mse_loss(vals_flat, ret_mb), F.mse_loss(vals_clipped, ret_mb))
+                    ent_loss = entropy.mean()
 
-                logits_clamped = logits_raw.clamp(-20, 20)
-                logits_masked  = logits_clamped.masked_fill(~mask_mb, -1e8)
+                    loss = pg_loss + self.value_coef * val_loss - self.entropy_coef * ent_loss
 
-                # Flatten (B, L) → (B*L,)
-                BL = B * L
-                logits_flat = logits_masked.reshape(BL, -1)
-                vals_flat   = vals_raw.reshape(BL)
-                act_flat    = act_mb.reshape(BL)
-                old_lp_flat = old_lp_mb.reshape(BL)
-                adv_flat    = adv_mb.reshape(BL)
-                ret_flat    = ret_mb.reshape(BL)
-                old_v_flat  = old_v_mb.reshape(BL)
+                    self.opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)
+                    self.opt.step()
 
-                dist       = Categorical(logits=logits_flat)
-                new_lp     = dist.log_prob(act_flat)
-                entropy    = dist.entropy()
+                    total_loss += loss.detach()
+                    total_pg   += pg_loss.detach()
+                    total_val  += val_loss.detach()
+                    total_ent  += ent_loss.detach()
+                    n_updates  += 1
 
-                ratio    = torch.exp(new_lp - old_lp_flat)
-                pg_loss1 = -adv_flat * ratio
-                pg_loss2 = -adv_flat * torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps)
-                pg_loss  = torch.max(pg_loss1, pg_loss2).mean()
-
-                vals_clipped = old_v_flat + torch.clamp(
-                    vals_flat - old_v_flat, -self.clip_eps, self.clip_eps
-                )
-                val_loss1 = F.mse_loss(vals_flat, ret_flat)
-                val_loss2 = F.mse_loss(vals_clipped, ret_flat)
-                val_loss  = torch.max(val_loss1, val_loss2)
-                ent_loss  = entropy.mean()
-
-                loss = pg_loss + self.value_coef * val_loss - self.entropy_coef * ent_loss
-
-                if torch.isnan(loss) or torch.isinf(loss):
-                    continue
-
-                self.opt.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)
-                self.opt.step()
-
-                if any(torch.isnan(p).any() for p in self.net.parameters()):
-                    print("  [WARN] NaN in weights detected, restoring backup")
+                if not torch.isfinite(total_loss) or any(torch.isnan(p).any() for p in self.net.parameters()):
+                    print("  [WARN] Non-finite loss/weights detected, restoring backup")
                     self.net.load_state_dict(self._weight_backup)
-                    continue
+                    total_loss.zero_(); total_pg.zero_(); total_val.zero_(); total_ent.zero_()
+                    n_updates = 0
+                    break
+        else:
+            chunks_per_mb = max(1, mini_batch_size // L)
+            for _ in range(ppo_epochs):
+                chunk_perm = torch.randperm(total_chunks, device=self.device)
+                for mb_start in range(0, total_chunks, chunks_per_mb):
+                    mb_idx = chunk_perm[mb_start:mb_start + chunks_per_mb]
+                    B = mb_idx.numel()
+                    if B == 0:
+                        continue
 
-                total_loss += loss.item()
-                total_pg   += pg_loss.item()
-                total_val  += val_loss.item()
-                total_ent  += ent_loss.item()
-                n_updates  += 1
+                    chunk_ids = mb_idx // N
+                    env_ids   = mb_idx % N
+
+                    obs_mb    = obs_chunked[chunk_ids, :, env_ids]
+                    act_mb    = act_chunked[chunk_ids, :, env_ids]
+                    old_lp_mb = old_lp_chunked[chunk_ids, :, env_ids]
+                    adv_mb    = adv_chunked[chunk_ids, :, env_ids]
+                    ret_mb    = ret_chunked[chunk_ids, :, env_ids]
+                    old_v_mb  = old_vals_chunked[chunk_ids, :, env_ids]
+                    mask_mb   = mask_chunked[chunk_ids, :, env_ids]
+
+                    h_mb = h_chunked[chunk_ids, env_ids].permute(1, 0, 2)
+                    c_mb = c_chunked[chunk_ids, env_ids].permute(1, 0, 2)
+
+                    logits_raw, vals_raw, _, _ = self.net(obs_mb, h_mb, c_mb)
+                    logits_masked = logits_raw.clamp(-20, 20).masked_fill(~mask_mb, -1e8)
+
+                    BL = B * L
+                    logits_flat = logits_masked.reshape(BL, -1)
+                    vals_flat   = vals_raw.reshape(BL)
+                    act_flat    = act_mb.reshape(BL)
+                    old_lp_flat = old_lp_mb.reshape(BL)
+                    adv_flat    = adv_mb.reshape(BL)
+                    ret_flat    = ret_mb.reshape(BL)
+                    old_v_flat  = old_v_mb.reshape(BL)
+
+                    dist    = Categorical(logits=logits_flat)
+                    new_lp  = dist.log_prob(act_flat)
+                    entropy = dist.entropy()
+
+                    ratio    = torch.exp(new_lp - old_lp_flat)
+                    pg_loss  = torch.max(
+                        -adv_flat * ratio,
+                        -adv_flat * torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps),
+                    ).mean()
+
+                    vals_clipped = old_v_flat + torch.clamp(vals_flat - old_v_flat, -self.clip_eps, self.clip_eps)
+                    val_loss = torch.max(F.mse_loss(vals_flat, ret_flat), F.mse_loss(vals_clipped, ret_flat))
+                    ent_loss = entropy.mean()
+
+                    loss = pg_loss + self.value_coef * val_loss - self.entropy_coef * ent_loss
+
+                    self.opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)
+                    self.opt.step()
+
+                    total_loss += loss.detach()
+                    total_pg   += pg_loss.detach()
+                    total_val  += val_loss.detach()
+                    total_ent  += ent_loss.detach()
+                    n_updates  += 1
+
+                if not torch.isfinite(total_loss) or any(torch.isnan(p).any() for p in self.net.parameters()):
+                    print("  [WARN] Non-finite loss/weights detected, restoring backup")
+                    self.net.load_state_dict(self._weight_backup)
+                    total_loss.zero_(); total_pg.zero_(); total_val.zero_(); total_ent.zero_()
+                    n_updates = 0
+                    break
 
         n = max(n_updates, 1)
         return {
-            "loss":     total_loss / n,
-            "pg_loss":  total_pg   / n,
-            "val_loss": total_val  / n,
-            "entropy":  total_ent  / n,
+            "loss":     float((total_loss / n).item()),
+            "pg_loss":  float((total_pg   / n).item()),
+            "val_loss": float((total_val  / n).item()),
+            "entropy":  float((total_ent  / n).item()),
         }
 
 
@@ -908,6 +1304,74 @@ def evaluate_ppo_vs_rulebot(
     }
 
 
+def evaluate_ppo_vs_rulebot_vectorized(
+    agent: PPOActorCritic,
+    config: PPOConfig,
+    num_games: int,
+    threshold: int,
+    device: torch.device,
+    noise: float = 0.0,
+) -> Dict[str, float]:
+    """GPU-vectorized evaluation: `num_games` full games played in parallel on `device`.
+
+    Team-0 uses greedy `agent` (per-seat LSTM state when enabled); Team-1 uses
+    `vectorized_rule_bot_actions` (exact parity with `rule_bot.py`).
+    """
+    agent.eval()
+    env = VectorizedPitchEnv(num_games, device, win_threshold=threshold, reward_mode="pitch_env")
+    obs = env.reset_all()
+    masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+
+    H = config.lstm_hidden
+    h_seats = torch.zeros(num_games, 4, H, device=device)
+    c_seats = torch.zeros(num_games, 4, H, device=device)
+
+    finished = torch.zeros(num_games, dtype=torch.bool, device=device)
+    wins = torch.zeros(num_games, dtype=torch.bool, device=device)
+    margins = torch.zeros(num_games, dtype=torch.float32, device=device)
+
+    while not finished.all():
+        active = ~finished
+        cp = env.current_player.long()
+        need_t0 = active & ((cp % 2) == 0)
+        need_t1 = active & ((cp % 2) == 1)
+
+        actions = torch.zeros(num_games, dtype=torch.long, device=device)
+
+        if need_t0.any():
+            idx0 = torch.where(need_t0)[0]
+            s0 = cp[idx0]
+            with torch.no_grad():
+                logits0, _, h0_out, c0_out = agent(
+                    obs[idx0].unsqueeze(1),
+                    h_seats[idx0, s0].unsqueeze(0),
+                    c_seats[idx0, s0].unsqueeze(0),
+                )
+            mask0 = masks[idx0] == 1
+            actions[idx0] = logits0[:, 0].masked_fill(~mask0, -1e8).argmax(dim=-1)
+            if config.use_lstm:
+                h_seats[idx0, s0] = h0_out[0]
+                c_seats[idx0, s0] = c0_out[0]
+
+        if need_t1.any():
+            rb_act = vectorized_rule_bot_actions(env, masks=masks, noise=noise)
+            actions = torch.where(need_t1, rb_act, actions)
+
+        obs, _, dones = env.step(actions, active_mask=active)
+        newly_done = active & dones
+        if newly_done.any():
+            wins[newly_done] = env.team_won(0)[newly_done]
+            s = env.scores[newly_done].float()
+            margins[newly_done] = s[:, 0] - s[:, 1]
+            finished[newly_done] = True
+        masks = (obs[:, 95:119] > 0.5).to(torch.int8)
+
+    return {
+        "win_rate": float(wins.float().mean().item()),
+        "avg_margin": float(margins.mean().item()),
+    }
+
+
 # ---------------------------------------------------------------------------
 # ONNX Export
 # ---------------------------------------------------------------------------
@@ -918,10 +1382,17 @@ def export_ppo_onnx(
     device: torch.device,
     opset: int = 17,
 ) -> None:
+    import inspect
     model.eval()
     dummy_obs = torch.zeros(1, 1, model.norm.normalized_shape[0], device=device)
     dummy_h   = torch.zeros(1, 1, model.lstm_hidden, device=device)
     dummy_c   = torch.zeros(1, 1, model.lstm_hidden, device=device)
+
+    export_kwargs = {}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        # PyTorch 2.6+ defaults to dynamo=True (opset 18 native LayerNormalization,
+        # which fails to downgrade to opset 13 and breaks onnxruntime-node numerics).
+        export_kwargs["dynamo"] = False
 
     torch.onnx.export(
         model,
@@ -939,6 +1410,7 @@ def export_ppo_onnx(
             "c_out":  {1: "batch"},
         },
         opset_version=opset,
+        **export_kwargs,
     )
     print(f"Exported ONNX model to {path}")
 
@@ -983,10 +1455,15 @@ def load_checkpoint(
 ) -> Tuple[int, float, int]:
     """Returns (total_steps, best_win_rate, curriculum_idx)."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
+    # Narrower-observation checkpoint (e.g. 141-dim) -> zero-pad inputs, fresh optimizer
+    agent_dim = agent.norm.normalized_shape[0]
+    upgraded = ckpt["model_state"]["norm.weight"].shape[0] < agent_dim
+    if upgraded:
+        ckpt["model_state"] = expand_ppo_input_dim(ckpt["model_state"], agent_dim)
+        print(f"  Expanded checkpoint inputs to {agent_dim} dims (fresh optimizer)")
     # Handle loading single-head checkpoint into multi-head model
     saved_keys = set(ckpt["model_state"].keys())
     model_keys = set(agent.state_dict().keys())
-    upgraded = False
     if "actor.0.weight" in saved_keys and "bid_head.0.weight" in model_keys:
         # Single-head checkpoint → multi-head model: use from_single_head
         tmp = PPOActorCritic(
@@ -1072,10 +1549,18 @@ def train_ppo(config: PPOConfig) -> None:
 
     # Behavioral cloning pretrain (skip if resuming or disabled)
     if not config.resume and not config.skip_bc:
-        pretrain_behavioral_cloning(agent, config, device)
+        if config.vectorized:
+            pretrain_behavioral_cloning_vectorized(agent, config, device)
+        else:
+            pretrain_behavioral_cloning(agent, config, device)
 
-    # Collector
-    collector = PitchRolloutCollector(config.num_envs, config, device)
+    # Collector + Evaluator
+    if config.vectorized:
+        collector = VectorizedPitchRolloutCollector(config.num_envs, config, device)
+        eval_fn = evaluate_ppo_vs_rulebot_vectorized
+    else:
+        collector = PitchRolloutCollector(config.num_envs, config, device)
+        eval_fn = evaluate_ppo_vs_rulebot
     collector.reset_envs(threshold)
 
     # ---------------------------------------------------------------
@@ -1103,7 +1588,7 @@ def train_ppo(config: PPOConfig) -> None:
                 agent, config.rollout_steps, threshold, noise
             )
             if config.normalize_rewards:
-                reward_normalizer.update(buf.rewards.numpy().ravel())
+                reward_normalizer.update(buf.rewards)
                 buf.rewards = reward_normalizer.normalize(buf.rewards)
             advantages, returns = buf.compute_gae(
                 last_vals, last_dones, config.gamma, config.gae_lambda
@@ -1157,7 +1642,7 @@ def train_ppo(config: PPOConfig) -> None:
 
     # Initial eval to establish baseline after BC + value warmup
     if not config.resume:
-        init_eval = evaluate_ppo_vs_rulebot(agent, config, config.eval_games, 54, device)
+        init_eval = eval_fn(agent, config, config.eval_games, 54, device)
         print(f"[BASELINE] WR={init_eval['win_rate']:.3f} | margin={init_eval['avg_margin']:.2f}")
         if writer:
             writer.add_scalar("eval/win_rate", init_eval["win_rate"], 0)
@@ -1168,9 +1653,14 @@ def train_ppo(config: PPOConfig) -> None:
     opp_pool = OpponentPool(config.pool_size) if config.self_play else None
     opp_net_cache: Optional[PPOActorCritic] = None  # reuse between rollouts
     opp_net_path: Optional[str] = None
+    opp_device = device if config.vectorized else torch.device("cpu")
+    if config.self_play and config.resume and opp_pool is not None:
+        opp_pool.add(config.resume)
+        opp_net_path = config.resume
     last_pool_step = total_steps
 
     print(f"Starting PPO training | threshold={threshold} | noise={noise} | target_wr={advance_wr}"
+          + (" | vectorized=True" if config.vectorized else "")
           + (f" | self_play=True" if config.self_play else ""))
     t_start = time.time()
 
@@ -1185,14 +1675,14 @@ def train_ppo(config: PPOConfig) -> None:
             if roll < config.self_play_ratio and opp_net_path:
                 # Self-play: use latest checkpoint (cached)
                 if opp_net_cache is None:
-                    opp_net_cache = load_opponent_net(opp_net_path, config)
+                    opp_net_cache = load_opponent_net(opp_net_path, config, device=opp_device)
                 rollout_opp_net = opp_net_cache
                 opp_label = "self"
             elif roll < config.self_play_ratio + config.pool_ratio:
                 # Pool opponent
                 pool_path = opp_pool.sample()
                 if pool_path:
-                    rollout_opp_net = load_opponent_net(pool_path, config)
+                    rollout_opp_net = load_opponent_net(pool_path, config, device=opp_device)
                     opp_label = "pool"
             # else: rule bot (rollout_opp_net stays None)
 
@@ -1206,7 +1696,7 @@ def train_ppo(config: PPOConfig) -> None:
         # 2. Normalize rewards + Compute GAE
         # -------------------------------------------------------------------
         if config.normalize_rewards:
-            reward_normalizer.update(buf.rewards.numpy().ravel())
+            reward_normalizer.update(buf.rewards)
             buf.rewards = reward_normalizer.normalize(buf.rewards)
         advantages, returns = buf.compute_gae(last_values, last_dones, config.gamma, config.gae_lambda)
 
@@ -1252,7 +1742,7 @@ def train_ppo(config: PPOConfig) -> None:
         # -------------------------------------------------------------------
         if total_steps - last_eval_step >= config.eval_freq:
             last_eval_step = total_steps
-            eval_metrics = evaluate_ppo_vs_rulebot(
+            eval_metrics = eval_fn(
                 agent, config, config.eval_games, 54, device
             )
             wr = eval_metrics["win_rate"]
@@ -1280,7 +1770,7 @@ def train_ppo(config: PPOConfig) -> None:
                 if threshold == 54 and noise == 0.0:
                     curr_wr = wr  # reuse main eval result
                 else:
-                    curr_eval = evaluate_ppo_vs_rulebot(
+                    curr_eval = eval_fn(
                         agent, config, config.eval_games, threshold, device, noise
                     )
                     curr_wr = curr_eval["win_rate"]

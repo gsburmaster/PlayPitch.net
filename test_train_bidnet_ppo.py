@@ -57,7 +57,8 @@ class TestBidNetPPO(unittest.TestCase):
             self.assertTrue((legal == 1.0).all())
             phase = buf["obs"][..., 89]
             self.assertTrue((phase != 2).all())                       # only BIDDING / CHOOSESUIT
-            self.assertTrue(((buf["obs"][..., 87] % 2) == 0).all())   # only team-0 seats
+            expected_teams = (torch.arange(24) % 2).unsqueeze(0).expand(6, -1)
+            self.assertTrue(((buf["obs"][..., 87].long() % 2) == expected_teams).all())  # both teams
             self.assertTrue((last_val[last_done] == 0).all())
         adv, ret = tb.gae(buf, last_val, last_done, 0.99, 0.95)
         self.assertTrue(torch.isfinite(adv).all() and torch.isfinite(ret).all())

@@ -5,7 +5,6 @@ import path from "path";
 import * as ort from "onnxruntime-node";
 import { PitchEngine } from "../game/PitchEngine.js";
 import { Phase } from "../game/constants.js";
-import { flattenObservation } from "../ai/flattenObservation.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "../..");
@@ -35,16 +34,15 @@ describe("bid model (agent_0_bid.onnx)", () => {
   });
 
   it("drives pickAIAction in BIDDING, as the masked argmax of its logits", async () => {
-    const { pickAIAction, getBidSession } = await import("../ai/AIPlayer.js");
+    const { pickAIAction, getBidSession, observationFor } = await import("../ai/AIPlayer.js");
     expect(await getBidSession()).not.toBeNull();
     for (let dealer = 0; dealer < 4; dealer++) {
       const e = new PitchEngine(54);
       e.reset(dealer);
       expect(e.phase).toBe(Phase.BIDDING);
       const mask = e.getActionMask();
-      // The model reads the leading slice of the observation it was exported for
-      // (141 for the current agent_0_bid.onnx; 161 once it is retrained).
-      const obs = flattenObservation(e, e.currentPlayer).slice(0, vectors[0].obs.length);
+      // The model reads the canonicalized (Team 0) leading slice for its width.
+      const obs = observationFor(sess, e, e.currentPlayer);
       const out = await sess.run({ state: new ort.Tensor("float32", obs, [1, obs.length]) });
       const logits = out["logits"].data as Float32Array;
       let best = -1;

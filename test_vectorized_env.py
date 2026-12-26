@@ -1758,6 +1758,167 @@ class TestBidHistoryAndEndgame161(unittest.TestCase):
         env.reset_all()
         self.assertTrue((env.scores == 0).all())
 
+    def test_high_bidder_resets_between_rounds_but_persists_on_game_end(self):
+        # 1. Continuing game: after round 1 won by seat 3, round 2 starts with current_high_bidder == 0
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=9)
+        py_env.dealer = 0
+        py_env.phase = Phase.PLAYING
+        py_env.trump_suit = Suit.HEARTS
+        py_env.current_bid = 5
+        py_env.current_high_bidder = 3
+        py_env.current_round_bids = [0, 0, 0, 5]
+        py_env.scores = [10, 10]
+        py_env.round_scores = [2, 6]
+        py_env.hands = [[] for _ in range(4)]
+        py_env.current_trick = []
+        vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU, reward_mode="pitch_env")
+
+        py_env.step(23)
+        vec_env.step(torch.tensor([23], dtype=torch.long))
+        self.assertEqual(py_env.number_of_rounds_played, 1)
+        self.assertEqual(py_env.current_high_bidder, 0)
+        self.assertEqual(int(vec_env.current_high_bidder[0].item()), 0)
+
+        # 2. Terminal round: team 1 (seat 3) crosses 54 as bidder -> current_high_bidder stays 3 and team 1 wins
+        py_end = PitchEnv(win_threshold=54)
+        py_end.reset(seed=9)
+        py_end.dealer = 0
+        py_end.phase = Phase.PLAYING
+        py_end.trump_suit = Suit.HEARTS
+        py_end.current_bid = 5
+        py_end.current_high_bidder = 3
+        py_end.current_round_bids = [0, 0, 0, 5]
+        py_end.scores = [53, 50]
+        py_end.round_scores = [3, 6]   # both cross 54 (56 vs 56); bidder team 1 must win!
+        py_end.hands = [[] for _ in range(4)]
+        py_end.current_trick = []
+        vec_end = VectorizedPitchEnv.from_pitch_env(py_end, 1, CPU, reward_mode="pitch_env")
+
+        _, _, done_py, _, _ = py_end.step(23)
+        _, _, done_vec = vec_end.step(torch.tensor([23], dtype=torch.long))
+        self.assertTrue(done_py)
+        self.assertTrue(bool(done_vec[0].item()))
+        self.assertEqual(py_end.current_high_bidder, 3)
+        self.assertEqual(int(vec_end.current_high_bidder[0].item()), 3)
+        self.assertTrue(py_end._team_won(1))
+        self.assertFalse(py_end._team_won(0))
+        self.assertTrue(bool(vec_end.team_won(1)[0].item()))
+        self.assertFalse(bool(vec_end.team_won(0)[0].item()))
+
+    def test_no_mid_auction_win_when_team_already_at_threshold(self):
+        """A team sitting >= 54 on defense cannot win during BIDDING or CHOOSESUIT."""
+        py_env = PitchEnv(win_threshold=54)
+        py_env.reset(seed=11)
+        py_env.dealer = 3
+        py_env.current_player = 0
+        py_env.phase = Phase.BIDDING
+        py_env.current_bid = 0
+        py_env.current_high_bidder = 0
+        py_env.scores = [55, 48]  # Team 0 crossed 54 on defense last round
+        vec_env = VectorizedPitchEnv.from_pitch_env(py_env, 1, CPU, reward_mode="pitch_env")
+
+        # 1. Pass with current_high_bidder == 0 must NOT end the game or award bonus
+        _, r_py, done_py, _, _ = py_env.step(10)
+        _, r_vec, done_vec = vec_env.step(torch.tensor([10], dtype=torch.long))
+        self.assertFalse(done_py)
+        self.assertFalse(bool(done_vec[0].item()))
+        self.assertEqual(r_py, 0.0)
+        self.assertEqual(float(r_vec[0, 0].item()), 0.0)
+
+        # 2. Team 1 passes, Team 0 (seat 2) bids 5 -> still must NOT end mid-auction!
+        py_env.step(10)
+        vec_env.step(torch.tensor([10], dtype=torch.long))
+        _, r_py, done_py, _, _ = py_env.step(11)  # seat 2 bids 5
+        _, r_vec, done_vec = vec_env.step(torch.tensor([11], dtype=torch.long))
+        self.assertFalse(done_py)
+        self.assertFalse(bool(done_vec[0].item()))
+        self.assertEqual(r_py, 0.0)
+        self.assertEqual(float(r_vec[0, 0].item()), 0.0)
+
+        # 3. Dealer passes and seat 2 chooses trump -> still not done until _end_round()
+        py_env.step(10)
+        vec_env.step(torch.tensor([10], dtype=torch.long))
+        _, _, done_py, _, _ = py_env.step(19)  # choose Hearts
+        _, _, done_vec = vec_env.step(torch.tensor([19], dtype=torch.long))
+        self.assertFalse(done_py)
+        self.assertFalse(bool(done_vec[0].item()))
+
+        # 4. If Team 0 gets set (55 - 5 = 50 < 54), game continues after _end_round()
+        py_env.hands = [[] for _ in range(4)]
+        py_env.current_trick = []
+        py_env.round_scores = [3, 7]
+        vec_env.load_from_pitch_env(py_env)
+        _, _, done_py, _, _ = py_env.step(23)
+        _, _, done_vec = vec_env.step(torch.tensor([23], dtype=torch.long))
+        self.assertFalse(done_py)
+        self.assertFalse(bool(done_vec[0].item()))
+        self.assertEqual(py_env.scores, [50, 55])
+        self.assertEqual(vec_env.scores[0].tolist(), [50, 55])
+
+    def test_rotate_obs_team1_to_team0_matches_physical_seat_rotation(self):
+        """rotate_obs_team1_to_team0 must match physically rotating all seats -1 mod 4 to 1e-6."""
+        from vectorized_env import rotate_obs_team1_to_team0
+        # Build a realistic mid-round PLAYING state with scores, partial trick, bid history
+        e1 = PitchEnv(win_threshold=54)
+        e1.reset(seed=7)
+        e1.scores = [42, 51]
+        e1.round_scores = [3, 6]
+        e1.dealer = 2
+        e1.current_bid = 7
+        e1.current_high_bidder = 1
+        e1.current_player = 3  # Team 1!
+        e1.trump_suit = Suit.SPADES
+        e1.phase = Phase.PLAYING
+        e1.number_of_rounds_played = 5
+        e1.player_cards_taken = [2, 3, 1, 4]
+        e1.current_round_bids = [0, 7, 0, 5]
+        e1.seat_voluntary_bids = [2, 4, 1, 3]
+        e1.seat_bid_sum = [11, 25, 6, 18]
+        e1.seat_auctions_won = [1, 2, 0, 2]
+        e1.seat_sets = [0, 1, 0, 1]
+        e1.current_trick = [(Card(Suit.SPADES, 15), 1), (Card(Suit.SPADES, 10), 2)]
+        e1.played_cards = [Card(Suit.SPADES, 15), Card(Suit.SPADES, 10)]
+
+        # Physically rotate every seat s -> (s + 3) % 4 (so old seat (s + 1) % 4 moves into new seat s)
+        e0 = e1.deep_copy()
+        e0.scores = [e1.scores[1], e1.scores[0]]
+        e0.round_scores = [e1.round_scores[1], e1.round_scores[0]]
+        e0.dealer = (e1.dealer + 3) % 4
+        e0.current_high_bidder = (e1.current_high_bidder + 3) % 4
+        e0.current_player = (e1.current_player + 3) % 4  # seat 2 (Team 0!)
+        e0.hands = [list(e1.hands[(s + 1) % 4]) for s in range(4)]
+        e0.player_cards_taken = [e1.player_cards_taken[(s + 1) % 4] for s in range(4)]
+        e0.current_round_bids = [e1.current_round_bids[(s + 1) % 4] for s in range(4)]
+        e0.seat_voluntary_bids = [e1.seat_voluntary_bids[(s + 1) % 4] for s in range(4)]
+        e0.seat_bid_sum = [e1.seat_bid_sum[(s + 1) % 4] for s in range(4)]
+        e0.seat_auctions_won = [e1.seat_auctions_won[(s + 1) % 4] for s in range(4)]
+        e0.seat_sets = [e1.seat_sets[(s + 1) % 4] for s in range(4)]
+        e0.current_trick = [(c, (p + 3) % 4) for c, p in e1.current_trick]
+
+        v1 = VectorizedPitchEnv.from_pitch_env(e1, 1, CPU)
+        v0 = VectorizedPitchEnv.from_pitch_env(e0, 1, CPU)
+        obs1, _ = v1.get_observations()
+        obs0, _ = v0.get_observations()
+        torch.testing.assert_close(rotate_obs_team1_to_team0(obs1), obs0, atol=1e-6, rtol=1e-6)
+
+        # Also test BIDDING before any bid (current_bid == 0 -> current_high_bidder stays 0)
+        e1.phase = Phase.BIDDING
+        e1.current_bid = 0
+        e1.current_high_bidder = 0
+        e1.trump_suit = None
+        e1.current_trick = []
+        e0.phase = Phase.BIDDING
+        e0.current_bid = 0
+        e0.current_high_bidder = 0
+        e0.trump_suit = None
+        e0.current_trick = []
+        v1 = VectorizedPitchEnv.from_pitch_env(e1, 1, CPU)
+        v0 = VectorizedPitchEnv.from_pitch_env(e0, 1, CPU)
+        obs1, _ = v1.get_observations()
+        obs0, _ = v0.get_observations()
+        torch.testing.assert_close(rotate_obs_team1_to_team0(obs1), obs0, atol=1e-6, rtol=1e-6)
+
     def test_repeat_interleave_and_concat_carry_history(self):
         env = VectorizedPitchEnv(2, CPU, endgame_reset_prob=0.25)
         env.reset_all()
@@ -1791,6 +1952,7 @@ class TestDiverseBidders(unittest.TestCase):
 
     def test_all_profiles_legal_and_per_seat_profiles(self):
         from vectorized_env import vectorized_diverse_bot_actions, NUM_BID_PROFILES
+        torch.manual_seed(0)
         N = 8 * NUM_BID_PROFILES
         env = VectorizedPitchEnv(N, CPU, reward_mode="pitch_env", endgame_reset_prob=0.5)
         env.reset_all()
@@ -1803,7 +1965,7 @@ class TestDiverseBidders(unittest.TestCase):
             a = vectorized_diverse_bot_actions(env, prof, masks)
             self.assertTrue((masks.gather(1, a.unsqueeze(1)) == 1).all())
             if step % 2 == 0:
-                is_bid = (env.phase == PHASE_BIDDING) & (a >= 11)
+                is_bid = (env.phase == PHASE_BIDDING) & (masks[:, 10] == 1) & (a >= 11)
                 bids_by_profile.index_add_(0, per_game[is_bid], torch.ones(int(is_bid.sum())))
             env.step(a)
             env.reset_done()

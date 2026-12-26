@@ -36,6 +36,7 @@ class PPOConfig:
     rollout_steps: int = 256   # team-0 steps per env per rollout
     diverse_bidders: bool = False      # team-1 bids with per-env BID_PROFILE_* styles (vectorized only)
     endgame_reset_prob: float = 0.0    # fraction of game resets starting near 54-54 (vectorized only)
+    bid_model: str = ""                # frozen BidNet (.pt/.onnx) for BIDDING/CHOOSESUIT (play-only co-training, vectorized)
     num_envs: int = 64
     bptt_chunk: int = 32       # chunk length for BPTT in PPO update
 

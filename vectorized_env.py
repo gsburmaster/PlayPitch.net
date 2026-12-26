@@ -215,7 +215,7 @@ class VectorizedPitchEnv:
 
     def load_from_pitch_env(self, py_env) -> None:
         """Broadcast a single PitchEnv's full state into all N slots."""
-        self.done.fill_(False)
+        self.done.fill_(bool(getattr(py_env, "game_over", False)))
 
         deck_cpu = torch.zeros(54, dtype=torch.int8)
         for i, card in enumerate(py_env.deck):
@@ -438,6 +438,7 @@ class VectorizedPitchEnv:
         self.phase[mask] = PHASE_BIDDING
         self.trump_suit[mask] = -1
         self.current_bid[mask] = 0
+        self.current_high_bidder[mask] = 0
         self.playing_iterator[mask] = 0
         self.round_scores[mask] = 0
         self.last_trick_points[mask] = 0
@@ -1278,13 +1279,34 @@ class VectorizedPitchEnv:
         round_ended = self._handle_no_valid_play(actions, play_mask)
         self._advance_after_play(actions, play_mask & ~round_ended)
 
-        # Match PitchEnv.step(): evaluate game-end condition at the end of every step
-        self._check_game_end(active & ~self.done)
-
+        # Game end is evaluated exclusively inside _end_round() (matching PitchEnv
+        # and PitchEngine.ts) so a team already >= win_threshold cannot win
+        # mid-auction on a pass or bid before playing out the hand.
         newly_done = self.done & active
         rewards = self._calculate_rewards(newly_done)
         obs, _ = self.get_observations()
         return obs, rewards, self.done.clone()
+
+
+def rotate_obs_team1_to_team0(obs: torch.Tensor) -> torch.Tensor:
+    """Rotate seat- and team-indexed observation fields by -1 mod 4 (swapping
+    Team 1 <-> Team 0). Exact symmetry of Auction Pitch: maps any Team 1
+    observation (seats 1/3) onto an equivalent canonical Team 0 observation
+    (seats 0/2) while leaving seat-relative and team-relative features intact.
+    Works for both 141-dim and 161-dim observations.
+    """
+    o = obs.clone()
+    o[:, 68], o[:, 69] = obs[:, 69], obs[:, 68]
+    o[:, 70], o[:, 71] = obs[:, 71], obs[:, 70]
+    for k in (72, 75, 78, 81):
+        non_empty = obs[:, k + 1] > 0
+        o[:, k + 2] = torch.where(non_empty, (obs[:, k + 2] + 3) % 4, obs[:, k + 2])
+    has_bid = obs[:, 84] > 0
+    o[:, 85] = torch.where(has_bid, (obs[:, 85] + 3) % 4, obs[:, 85])
+    o[:, 86] = (obs[:, 86] + 3) % 4
+    o[:, 87] = (obs[:, 87] + 3) % 4
+    o[:, 91:95] = obs[:, [92, 93, 94, 91]]
+    return o
 
 
 # ---------------------------------------------------------------------------

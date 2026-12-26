@@ -30,7 +30,7 @@ from pitch_env import PitchEnv
 from train import PitchEnvWrapper, flatten_observation
 from vectorized_env import (
     VectorizedPitchEnv, vectorized_rule_bot_actions, vectorized_diverse_bot_actions,
-    NUM_BID_PROFILES, PHASE_PLAYING,
+    NUM_BID_PROFILES, PHASE_PLAYING, rotate_obs_team1_to_team0,
 )
 import rule_bot as rb
 
@@ -834,6 +834,9 @@ class VectorizedPitchRolloutCollector:
         H = config.lstm_hidden
         self.h_seats = torch.zeros(N, 4, H, device=device)
         self.c_seats = torch.zeros(N, 4, H, device=device)
+        # Train on both Team 0 (even envs) and Team 1 (odd envs) so models
+        # master all 4 seats natively (no Team-1 performance drop in production).
+        self.agent_team = (torch.arange(N, device=device) % 2).long()
 
     def reset_envs(self, threshold: int) -> None:
         self.env = VectorizedPitchEnv(
@@ -861,8 +864,14 @@ class VectorizedPitchRolloutCollector:
         threshold: int,
         noise: float = 0.0,
         opp_net: Optional[PPOActorCritic] = None,
+        bid_net: Optional[nn.Module] = None,
     ) -> Tuple[RolloutBuffer, torch.Tensor, torch.Tensor]:
-        """Collect T team-0 steps per env on `self.device`."""
+        """Collect T team-0 steps per env on `self.device`.
+
+        When `bid_net` is given, frozen `bid_net` drives team-0 BIDDING/CHOOSESUIT
+        (and neural team-1 BIDDING/CHOOSESUIT), so the buffer stores ONLY team-0
+        PLAYING transitions and PPO co-trains card play + critic for `bid_net`'s auctions.
+        """
         cfg = self.config
         device = self.device
         N = self.N
@@ -879,17 +888,24 @@ class VectorizedPitchRolloutCollector:
         agent.eval()
         if opp_net is not None:
             opp_net.eval()
+        bid_width = bid_net.f[0].normalized_shape[0] if bid_net is not None else 0
+        if bid_net is not None:
+            bid_net.eval()
 
         reward_scale = cfg.reward_scale
 
         while True:
             cp = self.env.current_player.long()
-            is_t0 = (cp % 2) == 0
+            is_t0 = (cp % 2) == self.agent_team
             is_t1 = ~is_t0
+            playing = self.env.phase == PHASE_PLAYING
+            is_t0_train = is_t0 & (playing if bid_net is not None else torch.ones_like(is_t0))
 
-            need_t0 = (step_count < T) & is_t0
-            need_t1 = ((step_count < T) | has_open_step) & is_t1
-            active = need_t0 | need_t1
+            need_t0 = (step_count < T) & is_t0_train
+            need_other = ((step_count < T) | has_open_step) & (~is_t0_train)
+            need_t0_bid = need_other & is_t0
+            need_t1 = need_other & is_t1
+            active = need_t0 | need_other
             if not active.any():
                 break
 
@@ -925,7 +941,7 @@ class VectorizedPitchRolloutCollector:
                     self.h_seats[idx0, s0] = h0_out[0]
                     self.c_seats[idx0, s0] = c0_out[0]
 
-                # Attach any pre-first-step reward accumulated during opening team-1 turns
+                # Attach any pre-first-step reward accumulated during opening non-train turns
                 buf.rewards[t0, idx0] += pre_reward[idx0]
                 pre_reward[idx0] = 0.0
 
@@ -933,12 +949,14 @@ class VectorizedPitchRolloutCollector:
                 step_count[idx0] += 1
                 has_open_step[idx0] = True
 
+            # Frozen BidNet actions for team-0 BIDDING/CHOOSESUIT (plus neural team-1 auctions)
+            use_bid_net = need_t0_bid.clone()
+
             # Team-1 batched opponent on device (neural self-play/pool or GPU rule bot).
             # diverse_bidders: BIDDING/CHOOSESUIT from the env's bidding profile (rule-bot
             # suit choice); card play neural on neural_play envs, else rule bot / opp_net.
             if need_t1.any():
                 if cfg.diverse_bidders:
-                    playing = self.env.phase == PHASE_PLAYING
                     if opp_net is not None:
                         use_div = need_t1 & ~playing & self.neural_play
                         use_net = need_t1 & ~use_div
@@ -948,7 +966,11 @@ class VectorizedPitchRolloutCollector:
                 else:
                     use_div = torch.zeros_like(need_t1)
                     use_net = need_t1 if opp_net is not None else torch.zeros_like(need_t1)
-                use_rb = need_t1 & ~use_net & ~use_div
+                if bid_net is not None:
+                    t1_bid_neural = use_net & ~playing
+                    use_bid_net = use_bid_net | t1_bid_neural
+                    use_net = use_net & playing
+                use_rb = need_t1 & ~use_net & ~use_div & ~(use_bid_net & is_t1)
                 net1 = opp_net if opp_net is not None else agent
 
                 if use_net.any():
@@ -972,8 +994,18 @@ class VectorizedPitchRolloutCollector:
                     div_act = vectorized_diverse_bot_actions(self.env, self.bid_profiles, masks=masks)
                     actions = torch.where(use_div, div_act, actions)
 
+            if bid_net is not None and use_bid_net.any():
+                idx_b = torch.where(use_bid_net)[0]
+                obs_b = obs[idx_b, :bid_width]
+                is_odd_b = (cp[idx_b] % 2) == 1
+                if is_odd_b.any():
+                    obs_b = torch.where(is_odd_b.unsqueeze(1), rotate_obs_team1_to_team0(obs_b), obs_b)
+                with torch.no_grad():
+                    b_logits = bid_net(obs_b)
+                actions[idx_b] = b_logits.masked_fill(~(masks[idx_b] == 1), -1e9).argmax(dim=-1)
+
             obs, rewards_2, dones = self.env.step(actions, active_mask=active)
-            r0 = rewards_2[:, 0] * reward_scale
+            r0 = rewards_2[self.env._game_idx, self.agent_team] * reward_scale
 
             # Attribute reward to team-0's open step (or pre_reward if before first team-0 turn)
             open_active = active & has_open_step
@@ -1304,6 +1336,19 @@ def evaluate_ppo_vs_rulebot(
     }
 
 
+def _load_frozen_bid_net(path: str, device: torch.device) -> nn.Module:
+    """Load a frozen BidNet (.onnx or .pt) at its native width for co-training."""
+    from distill_bids import BidNet, onnx_state_dict
+    if path.endswith(".onnx"):
+        sd = onnx_state_dict(path)
+    else:
+        raw = torch.load(path, map_location="cpu", weights_only=False)
+        sd = raw.get("model_state", raw)
+    net = BidNet(sd["f.0.weight"].shape[0])
+    net.load_state_dict(sd)
+    return net.to(device).eval()
+
+
 def evaluate_ppo_vs_rulebot_vectorized(
     agent: PPOActorCritic,
     config: PPOConfig,
@@ -1311,13 +1356,17 @@ def evaluate_ppo_vs_rulebot_vectorized(
     threshold: int,
     device: torch.device,
     noise: float = 0.0,
+    bid_net: Optional[nn.Module] = None,
 ) -> Dict[str, float]:
     """GPU-vectorized evaluation: `num_games` full games played in parallel on `device`.
 
-    Team-0 uses greedy `agent` (per-seat LSTM state when enabled); Team-1 uses
-    `vectorized_rule_bot_actions` (exact parity with `rule_bot.py`).
+    Team-0 uses greedy `agent` (and `bid_net` for BIDDING/CHOOSESUIT if provided);
+    Team-1 uses `vectorized_rule_bot_actions` (exact parity with `rule_bot.py`).
     """
     agent.eval()
+    bid_width = bid_net.f[0].normalized_shape[0] if bid_net is not None else 0
+    if bid_net is not None:
+        bid_net.eval()
     env = VectorizedPitchEnv(num_games, device, win_threshold=threshold, reward_mode="pitch_env")
     obs = env.reset_all()
     masks = (obs[:, 95:119] > 0.5).to(torch.int8)
@@ -1329,29 +1378,46 @@ def evaluate_ppo_vs_rulebot_vectorized(
     finished = torch.zeros(num_games, dtype=torch.bool, device=device)
     wins = torch.zeros(num_games, dtype=torch.bool, device=device)
     margins = torch.zeros(num_games, dtype=torch.float32, device=device)
+    agent_team = (torch.arange(num_games, device=device) % 2).long()
 
     while not finished.all():
         active = ~finished
         cp = env.current_player.long()
-        need_t0 = active & ((cp % 2) == 0)
-        need_t1 = active & ((cp % 2) == 1)
+        need_t0 = active & ((cp % 2) == agent_team)
+        need_t1 = active & ~need_t0
 
         actions = torch.zeros(num_games, dtype=torch.long, device=device)
 
         if need_t0.any():
-            idx0 = torch.where(need_t0)[0]
-            s0 = cp[idx0]
-            with torch.no_grad():
-                logits0, _, h0_out, c0_out = agent(
-                    obs[idx0].unsqueeze(1),
-                    h_seats[idx0, s0].unsqueeze(0),
-                    c_seats[idx0, s0].unsqueeze(0),
-                )
-            mask0 = masks[idx0] == 1
-            actions[idx0] = logits0[:, 0].masked_fill(~mask0, -1e8).argmax(dim=-1)
-            if config.use_lstm:
-                h_seats[idx0, s0] = h0_out[0]
-                c_seats[idx0, s0] = c0_out[0]
+            if bid_net is not None:
+                t0_bid = need_t0 & (env.phase != PHASE_PLAYING)
+                t0_play = need_t0 & (env.phase == PHASE_PLAYING)
+                if t0_bid.any():
+                    idx_b = torch.where(t0_bid)[0]
+                    obs_b = obs[idx_b, :bid_width]
+                    is_odd_b = (cp[idx_b] % 2) == 1
+                    if is_odd_b.any():
+                        obs_b = torch.where(is_odd_b.unsqueeze(1), rotate_obs_team1_to_team0(obs_b), obs_b)
+                    with torch.no_grad():
+                        bl = bid_net(obs_b)
+                    actions[idx_b] = bl.masked_fill(~(masks[idx_b] == 1), -1e9).argmax(dim=-1)
+            else:
+                t0_play = need_t0
+
+            if t0_play.any():
+                idx0 = torch.where(t0_play)[0]
+                s0 = cp[idx0]
+                with torch.no_grad():
+                    logits0, _, h0_out, c0_out = agent(
+                        obs[idx0].unsqueeze(1),
+                        h_seats[idx0, s0].unsqueeze(0),
+                        c_seats[idx0, s0].unsqueeze(0),
+                    )
+                mask0 = masks[idx0] == 1
+                actions[idx0] = logits0[:, 0].masked_fill(~mask0, -1e8).argmax(dim=-1)
+                if config.use_lstm:
+                    h_seats[idx0, s0] = h0_out[0]
+                    c_seats[idx0, s0] = c0_out[0]
 
         if need_t1.any():
             rb_act = vectorized_rule_bot_actions(env, masks=masks, noise=noise)
@@ -1360,9 +1426,10 @@ def evaluate_ppo_vs_rulebot_vectorized(
         obs, _, dones = env.step(actions, active_mask=active)
         newly_done = active & dones
         if newly_done.any():
-            wins[newly_done] = env.team_won(0)[newly_done]
+            at = agent_team[newly_done]
+            wins[newly_done] = torch.where(at == 0, env.team_won(0)[newly_done], env.team_won(1)[newly_done])
             s = env.scores[newly_done].float()
-            margins[newly_done] = s[:, 0] - s[:, 1]
+            margins[newly_done] = torch.where(at == 0, s[:, 0] - s[:, 1], s[:, 1] - s[:, 0])
             finished[newly_done] = True
         masks = (obs[:, 95:119] > 0.5).to(torch.int8)
 
@@ -1555,9 +1622,17 @@ def train_ppo(config: PPOConfig) -> None:
             pretrain_behavioral_cloning(agent, config, device)
 
     # Collector + Evaluator
+    bid_net = None
+    if config.bid_model:
+        assert config.vectorized, "--bid_model co-training requires --vectorized true"
+        bid_net = _load_frozen_bid_net(config.bid_model, device)
+        print(f"  Loaded frozen BidNet for play co-training: {config.bid_model}")
+
     if config.vectorized:
         collector = VectorizedPitchRolloutCollector(config.num_envs, config, device)
-        eval_fn = evaluate_ppo_vs_rulebot_vectorized
+        eval_fn = lambda a, c, g, t, d, n=0.0: evaluate_ppo_vs_rulebot_vectorized(
+            a, c, g, t, d, n, bid_net=bid_net
+        )
     else:
         collector = PitchRolloutCollector(config.num_envs, config, device)
         eval_fn = evaluate_ppo_vs_rulebot
@@ -1585,7 +1660,7 @@ def train_ppo(config: PPOConfig) -> None:
         )
         for warmup_i in range(config.value_warmup_rollouts):
             buf, last_vals, last_dones = collector.collect(
-                agent, config.rollout_steps, threshold, noise
+                agent, config.rollout_steps, threshold, noise, bid_net=bid_net
             )
             if config.normalize_rewards:
                 reward_normalizer.update(buf.rewards)
@@ -1686,9 +1761,14 @@ def train_ppo(config: PPOConfig) -> None:
                     opp_label = "pool"
             # else: rule bot (rollout_opp_net stays None)
 
-        buf, last_values, last_dones = collector.collect(
-            agent, config.rollout_steps, threshold, noise, rollout_opp_net
-        )
+        if config.vectorized:
+            buf, last_values, last_dones = collector.collect(
+                agent, config.rollout_steps, threshold, noise, rollout_opp_net, bid_net=bid_net
+            )
+        else:
+            buf, last_values, last_dones = collector.collect(
+                agent, config.rollout_steps, threshold, noise, rollout_opp_net
+            )
         steps_this_rollout = config.rollout_steps * config.num_envs
         total_steps += steps_this_rollout
 

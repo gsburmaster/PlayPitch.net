@@ -139,6 +139,7 @@ class PitchEnv(gym.Env):
             self.seat_bid_sum = list(seat_bid_sum) if seat_bid_sum is not None else [0, 0, 0, 0]
             self.seat_auctions_won = list(seat_auctions_won) if seat_auctions_won is not None else [0, 0, 0, 0]
             self.seat_sets = list(seat_sets) if seat_sets is not None else [0, 0, 0, 0]
+            self.game_over = False
         except:
             raise Exception("Unable to load game state from inputted arguments")
         return
@@ -165,6 +166,7 @@ class PitchEnv(gym.Env):
         self.number_of_rounds_played = 0
         self.playing_iterator = 0
         self.last_trick_points = [0, 0]
+        self.game_over = False
         # Bid history, absolute seat order. current_round_bids: -1 = not yet acted,
         # 0 = passed, 5..12 = bid. The seat_* counters persist across rounds.
         self.current_round_bids = [-1, -1, -1, -1]
@@ -196,6 +198,7 @@ class PitchEnv(gym.Env):
         clone.trick_winner = self.trick_winner
         clone.number_of_rounds_played = self.number_of_rounds_played
         clone.playing_iterator = self.playing_iterator
+        clone.game_over = self.game_over
         # Lists of primitives
         clone.scores = list(self.scores)
         clone.round_scores = list(self.round_scores)
@@ -304,9 +307,11 @@ class PitchEnv(gym.Env):
         elif self.phase == Phase.PLAYING:  # Playing phase
             self._handle_play(action)
 
-        terminated = self._check_game_end()
+        # Game end is checked only inside _end_round() (matching PitchEngine.ts)
+        # so a team already >= win_threshold cannot win mid-auction before playing.
+        terminated = self.game_over
         truncated = False
-        reward = self._calculate_reward(team, scores_before)
+        reward = self._calculate_reward(team, scores_before, terminated=terminated)
         observation = self._get_observation()
         info = {}
         return observation, reward, terminated, truncated, info
@@ -441,6 +446,12 @@ class PitchEnv(gym.Env):
             else:
                 self.scores[self.current_high_bidder % 2] -= 20 if self.current_bid == 11 else 40
         self.scores[(self.current_high_bidder + 1) % 2] += self.round_scores[(self.current_high_bidder + 1) % 2]
+        self.number_of_rounds_played += 1
+        self.game_over = self._check_game_end()
+        # Keep current_high_bidder intact if the game just ended (needed by
+        # _team_won()), otherwise reset to 0 to match PitchEngine.newRound().
+        if not self.game_over:
+            self.current_high_bidder = 0
         self.dealer = (self.dealer + 1) % 4
         self.deck = self._create_deck()
         self.hands = [[] for _ in range(4)]
@@ -455,7 +466,6 @@ class PitchEnv(gym.Env):
         self.trick_winner = None
         self.player_cards_taken = [-1,-1,-1,-1]
         self.current_round_bids = [-1, -1, -1, -1]
-        self.number_of_rounds_played += 1
         self.playing_iterator = 0
         self._deal_cards()
 
@@ -531,7 +541,7 @@ class PitchEnv(gym.Env):
         return (self.scores[team] - self.scores[other] >= t or
                 (self.scores[team] >= t and self.current_high_bidder % 2 == team))
 
-    def _calculate_reward(self, team, scores_before):
+    def _calculate_reward(self, team, scores_before, terminated=None):
         other_team = 1 - team
         # Trick-level: points my team won minus points other team won
         reward = self.last_trick_points[team] - self.last_trick_points[other_team]
@@ -541,7 +551,8 @@ class PitchEnv(gym.Env):
         reward += score_delta
         # Game-end bonus: use team (captured before action) not current_player
         # (which may have changed during _end_round)
-        if self._check_game_end():
+        is_game_over = self._check_game_end() if terminated is None else terminated
+        if is_game_over:
             margin = self.scores[team] - self.scores[other_team]
             if self._team_won(team):
                 reward += 10 + min(abs(margin) / 5.0, 10)

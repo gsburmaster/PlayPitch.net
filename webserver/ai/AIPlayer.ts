@@ -1,7 +1,7 @@
 import * as ort from "onnxruntime-node";
 import { PitchEngine } from "../game/PitchEngine.js";
 import { Phase } from "../game/constants.js";
-import { flattenObservation } from "./flattenObservation.js";
+import { flattenObservation, rotateObsTeam1ToTeam0 } from "./flattenObservation.js";
 import { ismctsSearch } from "./search.js";
 import path from "path";
 import fs from "fs";
@@ -68,12 +68,16 @@ async function loadBidModel(): Promise<ort.InferenceSession | null> {
 }
 
 /**
- * flattenObservation() sized for `sess`. Features are only ever appended to the
- * observation (141 -> 161), so a model exported for fewer inputs reads the leading
- * slice — the exact vector it was trained on.
+ * flattenObservation() canonicalized to Team 0 (for odd seats, rotating seats
+ * -1 mod 4 so Team 1 plays at full Team 0 strength) and sized for `sess`.
+ * Features are only ever appended to the observation (141 -> 161), so a model
+ * exported for fewer inputs reads the leading slice.
  */
 export function observationFor(sess: ort.InferenceSession, engine: PitchEngine, seat: number): Float32Array {
-  const obs = flattenObservation(engine, seat);
+  let obs = flattenObservation(engine, seat);
+  if (seat % 2 === 1) {
+    obs = rotateObsTeam1ToTeam0(obs);
+  }
   const meta = sess.inputMetadata[sess.inputNames.indexOf("state")];
   const width = meta?.isTensor ? meta.shape[meta.shape.length - 1] : undefined;
   return typeof width === "number" && width < obs.length ? obs.slice(0, width) : obs;

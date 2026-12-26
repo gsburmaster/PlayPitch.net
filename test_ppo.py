@@ -622,6 +622,42 @@ class TestVectorizedPPO(unittest.TestCase):
             adv, _ = buf.compute_gae(last_vals, last_dones, cfg.gamma, cfg.gae_lambda)
             self.assertTrue(torch.isfinite(adv).all())
 
+    def test_bid_model_cotraining_collects_playing_only(self):
+        from train_ppo import (
+            VectorizedPitchRolloutCollector, _load_frozen_bid_net,
+            evaluate_ppo_vs_rulebot_vectorized,
+        )
+        cfg = self._make_161_config(use_lstm=False)
+        cfg.diverse_bidders = True
+        cfg.endgame_reset_prob = 0.25
+        cfg.rollout_steps = 24
+        dev = torch.device("cpu")
+        mk = lambda: PPOActorCritic(
+            input_dim=cfg.input_dim, output_dim=cfg.output_dim,
+            lstm_hidden=cfg.lstm_hidden, head_hidden=cfg.head_hidden,
+            multi_head=cfg.multi_head, phase_index=cfg.phase_index, use_lstm=False,
+        ).to(dev)
+        agent = mk()
+        bid_net = _load_frozen_bid_net("agent_0_bid.onnx", dev)
+        collector = VectorizedPitchRolloutCollector(cfg.num_envs, cfg, dev)
+        collector.reset_envs(threshold=54)
+        for opp in (None, mk()):
+            buf, last_vals, last_dones = collector.collect(
+                agent, cfg.rollout_steps, threshold=54, opp_net=opp, bid_net=bid_net)
+            self.assertEqual(buf.obs.shape, (cfg.rollout_steps, cfg.num_envs, 161))
+            # Every stored transition must be a PLAYING decision for that env's assigned team (even=0, odd=1)
+            self.assertTrue((buf.obs[..., 89] == 2.0).all())
+            expected_teams = (torch.arange(cfg.num_envs) % 2).unsqueeze(0).expand(cfg.rollout_steps, -1)
+            self.assertTrue(((buf.obs[..., 87].long() % 2) == expected_teams).all())
+            chosen_valid = buf.masks.gather(2, buf.actions.unsqueeze(-1)).squeeze(-1)
+            self.assertTrue((chosen_valid == 1.0).all())
+            adv, ret = buf.compute_gae(last_vals, last_dones, cfg.gamma, cfg.gae_lambda)
+            self.assertTrue(torch.isfinite(adv).all() and torch.isfinite(ret).all())
+        res = evaluate_ppo_vs_rulebot_vectorized(
+            agent, cfg, num_games=8, threshold=20, device=dev, bid_net=bid_net)
+        self.assertGreaterEqual(res["win_rate"], 0.0)
+        self.assertLessEqual(res["win_rate"], 1.0)
+
 
 class TestExpandInputDim(unittest.TestCase):
     """141-dim checkpoints warm-start 161-dim models (zero-padded inputs)."""

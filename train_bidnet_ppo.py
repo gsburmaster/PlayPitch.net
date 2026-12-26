@@ -28,7 +28,7 @@ from distill_bids import BidNet, export_bid_net, onnx_state_dict, pad_bidnet_sta
 from train_ppo import PPOActorCritic, _resolve_device
 from vectorized_env import (
     OBS_DIM, PHASE_BIDDING, PHASE_PLAYING, NUM_BID_PROFILES, VectorizedPitchEnv,
-    vectorized_diverse_bot_actions,
+    rotate_obs_team1_to_team0, vectorized_diverse_bot_actions,
 )
 
 MASK = slice(95, 119)
@@ -86,22 +86,28 @@ def _greedy(net, obs, masks):
     return logits.masked_fill(masks == 0, -1e9).argmax(dim=-1)
 
 
-def opponent_actions(env, obs, masks, need, opp_kind, t1_neural, play_net, bid_nets):
-    """Actions for the non-trained seats in `need`: team-0 PLAYING and all of team 1."""
+def opponent_actions(env, obs, masks, need, opp_kind, t1_neural, play_net, bid_nets, agent_team=None):
+    """Actions for the non-trained seats in `need`: agent's PLAYING and all opponent turns."""
     actions = torch.zeros(env.N, dtype=torch.long, device=env.device)
-    team1 = (env.current_player.long() % 2) == 1
+    cp_team = env.current_player.long() % 2
+    is_opp = (cp_team != agent_team) if agent_team is not None else (cp_team == 1)
     playing = env.phase == PHASE_PLAYING
-    use_play = need & playing & (~team1 | t1_neural)
+    use_play = need & playing & (~is_opp | t1_neural)
     heur = vectorized_diverse_bot_actions(env, opp_kind.clamp(max=NUM_BID_PROFILES - 1), masks)
     actions = torch.where(need, heur, actions)        # profile bids, rule-bot suit / card play
     if use_play.any():
         idx = torch.where(use_play)[0]
         actions[idx] = _greedy(play_net, obs[idx], masks[idx])
     for kind, net in bid_nets.items():
-        use = need & team1 & ~playing & (opp_kind == kind)
+        use = need & is_opp & ~playing & (opp_kind == kind)
         if use.any():
             idx = torch.where(use)[0]
-            actions[idx] = _greedy(net, obs[idx], masks[idx])
+            obs_u = obs[idx]
+            if kind == OPP_REF:
+                is_odd = (cp_team[idx] == 1)
+                if is_odd.any():
+                    obs_u = torch.where(is_odd.unsqueeze(1), rotate_obs_team1_to_team0(obs_u), obs_u)
+            actions[idx] = _greedy(net, obs_u, masks[idx])
     return actions
 
 
@@ -111,6 +117,7 @@ class SMDPCollector:
         self.p_self, self.p_ref, self.p_neural = p_self, p_ref, t1_neural_play
         self.env = VectorizedPitchEnv(N, device, reward_mode="pitch_env", endgame_reset_prob=endgame_reset_prob)
         self.obs = self.env.reset_all()
+        self.agent_team = (torch.arange(N, device=device) % 2).long()
         self.opp_kind = torch.zeros(N, dtype=torch.long, device=device)
         self.t1_neural = torch.zeros(N, dtype=torch.bool, device=device)
         self._resample(torch.ones(N, dtype=torch.bool, device=device))
@@ -125,8 +132,8 @@ class SMDPCollector:
 
     @torch.no_grad()
     def collect(self, model, T, play_net, bid_nets, reward_scale=1.0):
-        """T team-0 bid/suit decisions per env. Returns buffer dict, bootstrap values,
-        bootstrap dones, and reward bookkeeping (total vs unattributed)."""
+        """T bid/suit decisions per env (half Team 0, half Team 1). Returns buffer dict,
+        bootstrap values, bootstrap dones, and reward bookkeeping (total vs unattributed)."""
         env, N, dev = self.env, self.N, self.device
         buf = {k: torch.zeros(T, N, device=dev) for k in ("logp", "val", "rew", "done")}
         buf["obs"] = torch.zeros(T, N, self.obs.shape[1], device=dev)
@@ -139,13 +146,13 @@ class SMDPCollector:
         obs = self.obs
         masks = (obs[:, MASK] > 0.5).to(torch.int8)
         while True:
-            decision = ((env.current_player.long() % 2) == 0) & (env.phase != PHASE_PLAYING)
+            decision = ((env.current_player.long() % 2) == self.agent_team) & (env.phase != PHASE_PLAYING)
             active = ~((count >= T) & (decision | ~open_))
             if not active.any():
                 break
             dec = active & decision
             actions = opponent_actions(env, obs, masks, active & ~dec, self.opp_kind, self.t1_neural,
-                                       play_net, bid_nets)
+                                       play_net, bid_nets, agent_team=self.agent_team)
             if dec.any():
                 idx = torch.where(dec)[0]
                 logits, val = model(obs[idx])
@@ -158,7 +165,8 @@ class SMDPCollector:
                 count[idx] += 1
                 open_[idx] = True
             obs, r2, dones = env.step(actions, active_mask=active)
-            r0 = torch.where(active, r2[:, 0] * reward_scale, torch.zeros_like(r2[:, 0]))
+            r_agent = r2[env._game_idx, self.agent_team]
+            r0 = torch.where(active, r_agent * reward_scale, torch.zeros_like(r_agent))
             total += r0.sum()
             lost += r0[~open_].sum()   # auction steps before a game's first decision: always 0
             idx = torch.where(open_ & active)[0]
@@ -197,7 +205,11 @@ def ppo_update(model, opt, buf, adv, ret, ref_net, args, distill_only=False):
     logp_old, adv, ret = buf["logp"].reshape(-1), adv.reshape(-1), ret.reshape(-1)
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     with torch.no_grad():
-        ref_logp = F.log_softmax(ref_net(obs[:, :_width(ref_net)]).masked_fill(~mask, -1e9), dim=-1)
+        obs_ref = obs[:, :_width(ref_net)]
+        is_odd = (obs_ref[:, 87].long() % 2) == 1
+        if is_odd.any():
+            obs_ref = torch.where(is_odd.unsqueeze(1), rotate_obs_team1_to_team0(obs_ref), obs_ref)
+        ref_logp = F.log_softmax(ref_net(obs_ref).masked_fill(~mask, -1e9), dim=-1)
     stats = {}
     for _ in range(args.epochs):
         perm = torch.randperm(obs.shape[0], device=obs.device)

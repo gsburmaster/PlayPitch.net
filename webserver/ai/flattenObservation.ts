@@ -237,3 +237,38 @@ export function flattenObservation(engine: PitchEngine, seatIndex: number): Floa
 
   return out;
 }
+
+/**
+ * Rotate seat- and team-indexed observation fields by -1 mod 4 (swapping Team 1
+ * <-> Team 0). Exact symmetry of Auction Pitch (mirrors
+ * vectorized_env.rotate_obs_team1_to_team0): maps any Team 1 observation
+ * (seats 1/3) onto an equivalent canonical Team 0 observation (seats 0/2) so
+ * models trained on Team 0 play all 4 seats at full strength.
+ */
+export function rotateObsTeam1ToTeam0(obs: Float32Array): Float32Array {
+  const out = new Float32Array(obs);
+  // Swap team scores [68,69] and round scores [70,71]
+  out[68] = obs[69];
+  out[69] = obs[68];
+  out[70] = obs[71];
+  out[71] = obs[70];
+  // Rotate trick card seats at [74, 77, 80, 83] where card slot is non-empty (rank > 0)
+  for (const k of [72, 75, 78, 81]) {
+    if (obs[k + 1] > 0) {
+      out[k + 2] = (obs[k + 2] + 3) % 4;
+    }
+  }
+  // Rotate currentHighBidder (85) only when a bid has been placed (currentBid > 0)
+  if (obs[84] > 0) {
+    out[85] = (obs[85] + 3) % 4;
+  }
+  // Rotate dealer (86) and currentPlayer (87)
+  out[86] = (obs[86] + 3) % 4;
+  out[87] = (obs[87] + 3) % 4;
+  // Rotate playerCardsTaken [91..94]: new seat s gets old seat (s + 1) % 4
+  out[91] = obs[92];
+  out[92] = obs[93];
+  out[93] = obs[94];
+  out[94] = obs[91];
+  return out;
+}

@@ -5,6 +5,7 @@ import {
   CardData,
   cardToData,
   cardPoints,
+  isMisdealHand,
   OFF_JACK_MAP,
   ACTION_PASS,
   ACTION_BID_START,
@@ -126,6 +127,25 @@ export class PitchEngine {
     this.numberOfRoundsPlayed++;
     this.playingIterator = 0;
     this.currentRoundBids = [-1, -1, -1, -1];
+    this.dealCards();
+  }
+
+  /** Seats whose freshly dealt hand is a misdeal (no pointers, no face cards). */
+  findMisdealSeats(): number[] {
+    return [0, 1, 2, 3].filter((s) => isMisdealHand(this.hands[s]));
+  }
+
+  /** Reshuffle and redeal the current hand with the same dealer; scores and history are kept. */
+  redealMisdeal(): void {
+    this.deck = this.createDeck();
+    this.onDeckShuffled?.(this.deck.map(cardToData));
+    this.hands = [[], [], [], []];
+    this.currentBid = 0;
+    this.currentHighBidder = 0;
+    this.currentRoundBids = [-1, -1, -1, -1];
+    this.currentPlayer = (this.dealer + 1) % 4;
+    this.phase = Phase.BIDDING;
+    this.playerCardsTaken = [-1, -1, -1, -1];
     this.dealCards();
   }
 

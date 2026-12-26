@@ -3,7 +3,7 @@ import { gameReducer, initialGameState } from "../state/gameReducer";
 import type { GameState, GameAction } from "../state/gameReducer";
 
 // Re-export types for consumers
-export type { GameState, GameAction, BidEntry, RoundEndData, GameOverData, TrickResultData } from "../state/gameReducer";
+export type { GameState, GameAction, BidEntry, RoundEndData, GameOverData, TrickResultData, MisdealEntry } from "../state/gameReducer";
 
 const GameContext = createContext<GameState>(initialGameState);
 const GameDispatchContext = createContext<Dispatch<GameAction>>(() => {});

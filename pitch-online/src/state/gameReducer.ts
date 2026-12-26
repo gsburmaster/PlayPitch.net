@@ -30,6 +30,12 @@ export interface TrickResultData {
   roundScores: [number, number];
 }
 
+export interface MisdealEntry {
+  seatIndex: SeatIndex;
+  displayName: string;
+  hand: CardData[];
+}
+
 export interface GameState {
   seats: SeatInfo[];
   phase: Phase;
@@ -50,6 +56,8 @@ export interface GameState {
   trickHistory: TrickResultData[];
   roundEndData: RoundEndData | null;
   gameOverData: GameOverData | null;
+  // Shown until the redealt hand arrives (NEW_ROUND).
+  misdeals: MisdealEntry[] | null;
   localSeat: number | null;
   noValidPlayedSeats: number[];
 }
@@ -74,6 +82,7 @@ export const initialGameState: GameState = {
   trickHistory: [],
   roundEndData: null,
   gameOverData: null,
+  misdeals: null,
   localSeat: null,
   noValidPlayedSeats: [],
 };
@@ -89,6 +98,7 @@ export type GameAction =
   | { type: "TRICK_RESULT"; data: TrickResultData }
   | { type: "ROUND_END"; data: RoundEndData }
   | { type: "NEW_ROUND"; hand: CardData[]; dealer: number; currentPlayer: number; roundNumber: number; scores: [number, number] }
+  | { type: "MISDEAL"; misdeals: MisdealEntry[] }
   | { type: "GAME_OVER"; data: GameOverData }
   | { type: "LOBBY_UPDATE"; seats: SeatInfo[] }
   | { type: "PLAYER_STATUS"; seatIndex: number; isConnected: boolean; displayName: string }
@@ -208,7 +218,10 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         lastTrickResult: null,
         trickHistory: [],
         noValidPlayedSeats: [],
+        misdeals: null,
       };
+    case "MISDEAL":
+      return { ...state, misdeals: action.misdeals, actionMask: null };
     case "GAME_OVER":
       return { ...state, gameOverData: action.data };
     case "LOBBY_UPDATE":

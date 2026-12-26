@@ -10,6 +10,7 @@ import PlayerArea from "../components/game/PlayerArea";
 import TrickArea from "../components/game/TrickArea";
 import ActionPanel from "../components/game/ActionPanel";
 import RoundSummaryOverlay from "../components/game/RoundSummaryOverlay";
+import MisdealOverlay from "../components/game/MisdealOverlay";
 import GameOverOverlay from "../components/game/GameOverOverlay";
 import DisconnectedOverlay from "../components/common/DisconnectedOverlay";
 import HowToPlayModal from "../components/modals/HowToPlayModal";
@@ -198,6 +199,7 @@ export default function GameTable() {
       {game.roundEndData && !roundDismissed && (
         <RoundSummaryOverlay data={game.roundEndData} onDismiss={() => setRoundDismissed(true)} />
       )}
+      {game.misdeals && <MisdealOverlay misdeals={game.misdeals} />}
       {game.gameOverData && (
         <GameOverOverlay
           data={game.gameOverData}

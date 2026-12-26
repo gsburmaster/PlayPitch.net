@@ -447,6 +447,34 @@ describe("gameReducer", () => {
     });
   });
 
+  describe("MISDEAL", () => {
+    const misdeals = [{ seatIndex: 2 as const, displayName: "C", hand: [card(0, 4), card(3, 9)] }];
+
+    it("shows the misdeal and takes away the turn", () => {
+      const next = gameReducer(stateWith({ actionMask: [1, 0] }), { type: "MISDEAL", misdeals });
+      expect(next.misdeals).toEqual(misdeals);
+      expect(next.actionMask).toBeNull();
+    });
+
+    it("stays up through turn updates until the redealt hand arrives", () => {
+      let state = gameReducer(initialGameState, { type: "MISDEAL", misdeals });
+      state = gameReducer(state, {
+        type: "TURN_UPDATE", currentPlayer: 1, phase: 0, actionMask: null, currentBid: 0, currentHighBidder: 0, trumpSuit: null,
+      });
+      expect(state.misdeals).toEqual(misdeals);
+      state = gameReducer(state, { type: "NEW_ROUND", hand: [card(1, 15)], dealer: 0, currentPlayer: 1, roundNumber: 0, scores: [0, 0] });
+      expect(state.misdeals).toBeNull();
+    });
+
+    it("is cleared by a fresh game start", () => {
+      const state = gameReducer(initialGameState, { type: "MISDEAL", misdeals });
+      const next = gameReducer(state, {
+        type: "GAME_START", hand: [], dealer: 0, currentPlayer: 1, phase: 0, scores: [0, 0], roundNumber: 0, seats: [],
+      });
+      expect(next.misdeals).toBeNull();
+    });
+  });
+
   describe("GAME_OVER", () => {
     it("sets gameOverData", () => {
       const data = { winner: 0 as const, finalScores: [54, 30] as [number, number], reason: "First to 54" };

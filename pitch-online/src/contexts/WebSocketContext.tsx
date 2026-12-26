@@ -185,6 +185,10 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           });
           break;
 
+        case "game:misdeal":
+          gameDispatch({ type: "MISDEAL", misdeals: msg.misdeals as never[] });
+          break;
+
         case "game:over": {
           // The saved session stays: the room lives on if everyone plays again.
           const winner = msg.winner as 0 | 1;

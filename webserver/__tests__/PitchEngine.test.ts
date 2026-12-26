@@ -5,6 +5,7 @@ import {
   Phase,
   Card,
   cardPoints,
+  isMisdealHand,
   OFF_JACK_MAP,
   ACTION_PASS,
   ACTION_BID_START,
@@ -1161,6 +1162,98 @@ describe("PitchEngine", () => {
       expect(engine.numberOfRoundsPlayed).toBe(0);
       engine.newRound();
       expect(engine.numberOfRoundsPlayed).toBe(1);
+    });
+  });
+
+  // --- Misdeal ---
+
+  describe("misdeal", () => {
+    // Nine cards, every one a 4 through 9: no pointers, no face cards.
+    const blankHand = (): Card[] => [
+      { suit: Suit.HEARTS, rank: 4 },
+      { suit: Suit.HEARTS, rank: 5 },
+      { suit: Suit.DIAMONDS, rank: 6 },
+      { suit: Suit.DIAMONDS, rank: 7 },
+      { suit: Suit.CLUBS, rank: 8 },
+      { suit: Suit.CLUBS, rank: 9 },
+      { suit: Suit.SPADES, rank: 4 },
+      { suit: Suit.SPADES, rank: 5 },
+      { suit: Suit.SPADES, rank: 9 },
+    ];
+
+    it("is a misdeal when every card is a 4 through 9", () => {
+      expect(isMisdealHand(blankHand())).toBe(true);
+    });
+
+    it.each([
+      [2, "2"],
+      [3, "3"],
+      [10, "10"],
+      [11, "Joker"],
+      [12, "Jack"],
+      [13, "Queen"],
+      [14, "King"],
+      [15, "Ace"],
+    ])("a single rank-%i card (%s) prevents a misdeal", (rank) => {
+      const hand = blankHand();
+      hand[8] = { suit: rank === 11 ? null : Suit.SPADES, rank };
+      expect(isMisdealHand(hand)).toBe(false);
+    });
+
+    it("an empty hand is not a misdeal", () => {
+      expect(isMisdealHand([])).toBe(false);
+    });
+
+    it("findMisdealSeats lists every seat holding a misdeal", () => {
+      engine.hands = [blankHand(), blankHand(), blankHand(), blankHand()];
+      engine.hands[0][0] = { suit: Suit.HEARTS, rank: 15 };
+      engine.hands[2][0] = { suit: null, rank: 11 };
+      expect(engine.findMisdealSeats()).toEqual([1, 3]);
+
+      engine.hands[1][0] = { suit: Suit.HEARTS, rank: 3 };
+      engine.hands[3][0] = { suit: Suit.HEARTS, rank: 13 };
+      expect(engine.findMisdealSeats()).toEqual([]);
+    });
+
+    it("redealMisdeal reshuffles and redeals the same dealer's hand, keeping scores and history", () => {
+      engine.reset(2);
+      engine.scores = [12, -5];
+      engine.numberOfRoundsPlayed = 4;
+      engine.seatVoluntaryBids = [1, 2, 3, 4];
+      engine.seatBidSum = [5, 12, 18, 26];
+      engine.seatAuctionsWon = [1, 1, 2, 0];
+      engine.seatSets = [0, 1, 1, 0];
+      engine.hands[1] = blankHand();
+      engine.step(ACTION_BID_START); // seat 3 bids 5 before anyone notices
+      const shuffled: number[] = [];
+      engine.onDeckShuffled = (deck) => shuffled.push(deck.length);
+
+      engine.redealMisdeal();
+
+      expect(shuffled).toEqual([54]);
+      expect(engine.hands.map((h) => h.length)).toEqual([9, 9, 9, 9]);
+      expect(engine.deck.length).toBe(54 - 36);
+      expect(engine.dealer).toBe(2);
+      expect(engine.currentPlayer).toBe(3);
+      expect(engine.phase).toBe(Phase.BIDDING);
+      expect(engine.currentBid).toBe(0);
+      expect(engine.currentHighBidder).toBe(0);
+      expect(engine.currentRoundBids).toEqual([-1, -1, -1, -1]);
+      expect(engine.playerCardsTaken).toEqual([-1, -1, -1, -1]);
+      expect(engine.scores).toEqual([12, -5]);
+      expect(engine.numberOfRoundsPlayed).toBe(4);
+      expect(engine.seatVoluntaryBids).toEqual([1, 2, 3, 4]);
+      expect(engine.seatBidSum).toEqual([5, 12, 18, 26]);
+      expect(engine.seatAuctionsWon).toEqual([1, 1, 2, 0]);
+      expect(engine.seatSets).toEqual([0, 1, 1, 0]);
+    });
+
+    it("reset leaves a misdeal for the caller to handle", () => {
+      // About 1 deal in 1,000 is a misdeal; the engine must not redeal on its own
+      // (the room shows it to the table first).
+      const e = new PitchEngine();
+      for (let i = 0; i < 20000 && e.findMisdealSeats().length === 0; i++) e.reset(0);
+      expect(e.findMisdealSeats().length).toBeGreaterThan(0);
     });
   });
 

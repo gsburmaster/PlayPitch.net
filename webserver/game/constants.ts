@@ -33,6 +33,12 @@ export function cardPoints(card: Card): number {
   return 0;
 }
 
+// Misdeal: a dealt hand with no pointers (2, 3, 10, Joker, J, A) and no face
+// cards (J, Q, K, A) — i.e. every card is a 4 through 9.
+export function isMisdealHand(hand: Card[]): boolean {
+  return hand.length > 0 && hand.every((c) => c.rank >= 4 && c.rank <= 9);
+}
+
 export const RANK_NAMES: Record<number, string> = {
   11: "Joker",
   12: "J",

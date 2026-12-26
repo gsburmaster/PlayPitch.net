@@ -28,6 +28,8 @@ describe("Room", () => {
     vi.useFakeTimers();
     onDestroy = vi.fn();
     room = new Room("TEST1", onDestroy);
+    // About 1 deal in 1,000 is a misdeal; keep them out of tests that aren't about them.
+    vi.spyOn(room.engine, "findMisdealSeats").mockReturnValue([]);
   });
 
   afterEach(() => {
@@ -460,6 +462,135 @@ describe("Room", () => {
         expect(round.deck).toHaveLength(54);
         expect(round.actions.length).toBeGreaterThan(0);
       }
+    });
+  });
+
+  // --- Misdeal ---
+
+  describe("misdeal", () => {
+    const MISDEAL_DELAY = 3000;
+    const sentTo = (ws: import("ws").WebSocket) =>
+      (ws.send as ReturnType<typeof vi.fn>).mock.calls.map((c) => JSON.parse(c[0] as string));
+
+    // Seat 1 is reported as misdealt until the hand is redealt.
+    function misdealSeat1UntilRedeal() {
+      const misdealSeats = vi.mocked(room.engine.findMisdealSeats);
+      misdealSeats.mockReturnValue([1]);
+      const redeal = room.engine.redealMisdeal.bind(room.engine);
+      return vi.spyOn(room.engine, "redealMisdeal").mockImplementation(() => {
+        redeal();
+        misdealSeats.mockReturnValue([]);
+      });
+    }
+
+    // One human at seat 0; dealer 0, so AI seat 1 bids first.
+    function startOneHumanGame(): import("ws").WebSocket {
+      room.addPlayer("p1", "Alice", false);
+      room.addAIPlayersAtSeats([1, 2, 3] as SeatIndex[]);
+      const ws = mockWs();
+      room.attachSocket("p1", ws);
+      const reset = room.engine.reset.bind(room.engine);
+      vi.spyOn(room.engine, "reset").mockImplementation(() => reset(0));
+      room.startGame();
+      return ws;
+    }
+
+    it("on game start: shows the dealt hand, pauses, then redeals with the same dealer", async () => {
+      vi.mocked(pickAIAction).mockClear();
+      const redeal = misdealSeat1UntilRedeal();
+      const ws = startOneHumanGame();
+      const misdealtHand = room.engine.getHandData(1);
+
+      expect(sentTo(ws).map((m) => m.type)).toEqual(["game:start", "game:misdeal"]);
+      expect(sentTo(ws)[1].misdeals).toEqual([{ seatIndex: 1, displayName: "AI Alpha", hand: misdealtHand }]);
+
+      // Nobody acts during the pause, even if something nudges the AI (e.g. a takeover).
+      room.processAITurns();
+      expect((room as any)._aiTurnPending).toBe(false);
+      room.handleAction("p1", 10);
+      expect(sentTo(ws).at(-1)).toMatchObject({ type: "error", code: "MISDEAL_IN_PROGRESS" });
+      await vi.advanceTimersByTimeAsync(MISDEAL_DELAY - 1);
+      expect(redeal).not.toHaveBeenCalled();
+      expect(pickAIAction).not.toHaveBeenCalled();
+
+      (ws.send as ReturnType<typeof vi.fn>).mockClear();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(redeal).toHaveBeenCalledOnce();
+      expect(sentTo(ws).map((m) => m.type)).toEqual(["game:newRound", "game:turn"]);
+      expect(sentTo(ws)[0]).toMatchObject({ hand: room.engine.getHandData(0), dealer: 0, currentPlayer: 1, roundNumber: 0 });
+      expect(room.engine.dealer).toBe(0);
+      expect((room as any)._aiTurnPending).toBe(true);
+    });
+
+    it("on a new round: shows the misdeal after the new hand is sent, then redeals", async () => {
+      const sockets = [0, 1, 2, 3].map((i) => {
+        room.addPlayer(`p${i}`, `P${i}`, false);
+        const ws = mockWs();
+        room.attachSocket(`p${i}`, ws);
+        return ws;
+      });
+      room.startGame();
+      for (let i = 0; i < 200 && (room as any)._roundEndTimeout === null; i++) {
+        room.handleAction(`p${room.engine.currentPlayer}`, room.engine.getActionMask().indexOf(1));
+      }
+      const { dealer, numberOfRoundsPlayed } = room.engine;
+      const scores = [...room.engine.scores];
+      misdealSeat1UntilRedeal();
+      (sockets[0].send as ReturnType<typeof vi.fn>).mockClear();
+
+      await vi.advanceTimersByTimeAsync(3500); // the round-end pause
+      expect(sentTo(sockets[0]).map((m) => m.type)).toEqual(["game:newRound", "game:misdeal"]);
+      expect(sentTo(sockets[0])[1].misdeals[0]).toMatchObject({ seatIndex: 1, displayName: "P1" });
+
+      const seat = room.engine.currentPlayer;
+      room.handleAction(`p${seat}`, room.engine.getActionMask().indexOf(1));
+      expect(sentTo(sockets[seat]).at(-1)).toMatchObject({ type: "error", code: "MISDEAL_IN_PROGRESS" });
+
+      (sockets[0].send as ReturnType<typeof vi.fn>).mockClear();
+      await vi.advanceTimersByTimeAsync(MISDEAL_DELAY);
+      expect(sentTo(sockets[0]).map((m) => m.type)).toEqual(["game:newRound", "game:turn"]);
+      expect(sentTo(sockets[0])[0]).toMatchObject({ dealer, roundNumber: numberOfRoundsPlayed, scores });
+      expect(room.engine.scores).toEqual(scores);
+    });
+
+    it("redeals back-to-back misdeals, giving up after 10 in a row", async () => {
+      vi.mocked(room.engine.findMisdealSeats).mockReturnValue([1]); // every deal is a misdeal
+      const redeal = vi.spyOn(room.engine, "redealMisdeal");
+      const ws = startOneHumanGame();
+
+      await vi.advanceTimersByTimeAsync(10 * MISDEAL_DELAY);
+      expect(redeal).toHaveBeenCalledTimes(10);
+      const types = sentTo(ws).map((m) => m.type);
+      expect(types.filter((t) => t === "game:misdeal")).toHaveLength(10);
+      expect(types.at(-1)).toBe("game:turn");
+      expect((room as any)._misdealTimeout).toBeNull();
+      expect((room as any)._aiTurnPending).toBe(true);
+    });
+
+    it("a player who reconnects during the pause sees the misdeal and can't act", () => {
+      misdealSeat1UntilRedeal();
+      room.addPlayer("p1", "Alice", false);
+      room.addAIPlayersAtSeats([1, 2, 3] as SeatIndex[]);
+      room.attachSocket("p1", mockWs());
+      const reset = room.engine.reset.bind(room.engine);
+      vi.spyOn(room.engine, "reset").mockImplementation(() => reset(3)); // the human bids first
+      room.startGame();
+
+      const ws = mockWs();
+      room.attachSocket("p1", ws);
+      room.sendFullStateSync("p1");
+      const msgs = sentTo(ws);
+      expect(msgs.find((m) => m.type === "game:turn").actionMask).toBeNull();
+      expect(msgs.at(-1)).toMatchObject({ type: "game:misdeal", misdeals: [{ seatIndex: 1 }] });
+    });
+
+    it("destroy cancels a pending redeal", async () => {
+      const redeal = misdealSeat1UntilRedeal();
+      startOneHumanGame();
+      room.destroy();
+      expect((room as any)._misdealTimeout).toBeNull();
+      await vi.advanceTimersByTimeAsync(MISDEAL_DELAY);
+      expect(redeal).not.toHaveBeenCalled();
     });
   });
 

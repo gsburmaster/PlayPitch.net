@@ -162,6 +162,11 @@ export interface GameNewRoundMessage {
   scores: [number, number];
 }
 
+export interface GameMisdealMessage {
+  type: "game:misdeal";
+  misdeals: { seatIndex: SeatIndex; displayName: string; hand: CardData[] }[];
+}
+
 export interface GameOverMessage {
   type: "game:over";
   winner: 0 | 1;
@@ -204,6 +209,7 @@ export type ServerMessage =
   | GameTrickResultMessage
   | GameRoundEndMessage
   | GameNewRoundMessage
+  | GameMisdealMessage
   | GameOverMessage
   | LobbyReturnMessage
   | PlayerStatusMessage

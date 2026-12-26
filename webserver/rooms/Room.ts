@@ -19,6 +19,9 @@ export type RoomState = "lobby" | "playing" | "gameOver" | "closed";
 const AI_SEARCH_MS = Number(process.env.AI_SEARCH_MS ?? "0");
 const AI_PACING_MIN_MS = Number(process.env.AI_PACING_MIN_MS ?? "400");
 const AI_PACING_JITTER_MS = Number(process.env.AI_PACING_JITTER_MS ?? "500");
+// How long everyone sees a misdealt hand before it is reshuffled and redealt.
+const MISDEAL_DELAY_MS = Number(process.env.MISDEAL_DELAY_MS ?? "3000");
+const MAX_CONSECUTIVE_MISDEALS = 10;
 
 export class Room {
   code: string;
@@ -32,6 +35,7 @@ export class Room {
   private _aiTurnPending = false;
   private _aiTimeout: ReturnType<typeof setTimeout> | null = null;
   private _roundEndTimeout: ReturnType<typeof setTimeout> | null = null;
+  private _misdealTimeout: ReturnType<typeof setTimeout> | null = null;
   private gameLogger: GameLogger | null = null;
   onDestroy: () => void;
 
@@ -236,11 +240,7 @@ export class Room {
       }
     }
 
-    // Send initial turn
-    this.broadcastTurn();
-
-    // If first player is AI, start AI processing
-    this.processAITurns();
+    this.startBiddingOrRedeal();
   }
 
   handleAction(playerId: string, action: number): void {
@@ -254,6 +254,10 @@ export class Room {
     // but players haven't been sent it yet.
     if (this._roundEndTimeout !== null) {
       this.send(playerId, { type: "error", message: "The next round hasn't started yet", code: "BETWEEN_ROUNDS" });
+      return;
+    }
+    if (this._misdealTimeout !== null) {
+      this.send(playerId, { type: "error", message: "Misdeal — the hand is being redealt", code: "MISDEAL_IN_PROGRESS" });
       return;
     }
     if (this.engine.currentPlayer !== player.seatIndex) {
@@ -357,20 +361,8 @@ export class Room {
             this._roundEndTimeout = setTimeout(() => {
               this._roundEndTimeout = null;
               if (this.state !== "playing" || this.engine.gameOver) return;
-              for (const p of this.players) {
-                if (!p.isAI) {
-                  this.send(p.playerId, {
-                    type: "game:newRound",
-                    hand: this.engine.getHandData(p.seatIndex),
-                    dealer: this.engine.dealer,
-                    currentPlayer: this.engine.currentPlayer,
-                    roundNumber: this.engine.numberOfRoundsPlayed,
-                    scores: [...this.engine.scores] as [number, number],
-                  });
-                }
-              }
-              this.broadcastTurn();
-              this.processAITurns();
+              this.sendNewRound();
+              this.startBiddingOrRedeal();
             }, 3500);
           }
           break;
@@ -397,6 +389,54 @@ export class Room {
     }
   }
 
+  private sendNewRound(): void {
+    for (const p of this.players) {
+      if (!p.isAI) {
+        this.send(p.playerId, {
+          type: "game:newRound",
+          hand: this.engine.getHandData(p.seatIndex),
+          dealer: this.engine.dealer,
+          currentPlayer: this.engine.currentPlayer,
+          roundNumber: this.engine.numberOfRoundsPlayed,
+          scores: [...this.engine.scores] as [number, number],
+        });
+      }
+    }
+  }
+
+  /**
+   * Start bidding on the hands just dealt — unless a hand is a misdeal. Then
+   * everyone is shown the misdealt hand(s), and after a pause the same dealer
+   * reshuffles and redeals.
+   */
+  private startBiddingOrRedeal(consecutiveMisdeals = 0): void {
+    if (consecutiveMisdeals >= MAX_CONSECUTIVE_MISDEALS || this.engine.findMisdealSeats().length === 0) {
+      this.broadcastTurn();
+      this.processAITurns();
+      return;
+    }
+    this.broadcast(this.misdealMessage());
+    this._misdealTimeout = setTimeout(() => {
+      this._misdealTimeout = null;
+      if (this.state !== "playing") return;
+      this.engine.redealMisdeal();
+      this.gameLogger?.startRound(this.getAISeatIndices()); // the round is logged with the new deck
+      this.sendNewRound();
+      this.startBiddingOrRedeal(consecutiveMisdeals + 1);
+    }, MISDEAL_DELAY_MS);
+  }
+
+  private misdealMessage(): ServerMessage {
+    return {
+      type: "game:misdeal",
+      misdeals: this.engine.findMisdealSeats().map((seat) => ({
+        seatIndex: seat as SeatIndex,
+        displayName: this.getPlayerBySeat(seat)?.displayName ?? "Unknown",
+        hand: this.engine.getHandData(seat),
+      })),
+    };
+  }
+
   private broadcastTurn(): void {
     const mask = this.engine.getActionMask();
     for (const p of this.players) {
@@ -416,7 +456,7 @@ export class Room {
 
   processAITurns(): void {
     if (this.state !== "playing" || this.engine.gameOver) return;
-    if (this._aiTurnPending || this._roundEndTimeout !== null) return;
+    if (this._aiTurnPending || this._roundEndTimeout !== null || this._misdealTimeout !== null) return;
 
     const currentSeat = this.engine.currentPlayer;
     const currentPlayer = this.getPlayerBySeat(currentSeat);
@@ -523,17 +563,22 @@ export class Room {
         });
       }
 
-      // Turn info
+      // Turn info (no one can act while a misdeal is on display)
       const mask = this.engine.getActionMask();
+      const canAct = player.seatIndex === this.engine.currentPlayer && this._misdealTimeout === null;
       this.send(playerId, {
         type: "game:turn",
         currentPlayer: this.engine.currentPlayer,
         phase: this.engine.phase,
-        actionMask: player.seatIndex === this.engine.currentPlayer ? mask : null,
+        actionMask: canAct ? mask : null,
         currentBid: this.engine.currentBid,
         currentHighBidder: this.engine.currentHighBidder,
         trumpSuit: this.engine.trumpSuit,
       });
+
+      if (this._misdealTimeout !== null) {
+        this.send(playerId, this.misdealMessage());
+      }
 
       if (this.state === "gameOver" && this.engine.winner !== null) {
         this.send(playerId, {
@@ -578,6 +623,10 @@ export class Room {
     if (this._roundEndTimeout) {
       clearTimeout(this._roundEndTimeout);
       this._roundEndTimeout = null;
+    }
+    if (this._misdealTimeout) {
+      clearTimeout(this._misdealTimeout);
+      this._misdealTimeout = null;
     }
     resetAIHiddenStates(this.code);
     for (const p of this.players) {
